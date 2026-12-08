@@ -19,6 +19,11 @@ model = ""
 
 # The NAME of the environment variable that holds your API key. Never put the key itself in this file.
 api_key_env = "GARLIC_QUEUE_API_KEY"
+# Or: a file holding only the key (used when that variable isn't set). Keep the file out of anything you share.
+api_key_file = ""
+
+# Optional: what the window and answers call this server (up to 24 characters), e.g. "PS4". Empty = "Model".
+server_name = ""
 
 timeout_seconds = 300           # allowed: 5 to 3600
 temperature = 0.2               # allowed: 0.0 to 2.0
@@ -28,6 +33,19 @@ strip_thinking = true          # keep true: hides a thinking model's <think> not
 # Empty = don't send it (the server's own setting decides). Allowed: none, minimal, low, medium, high.
 # "none" turns thinking off where the server supports it (Ollama, llama.cpp, Gemini Flash). See docs/LOCAL-LLMS.md.
 reasoning_effort = ""
+# The model's own thinking switch (chat_template_kwargs.enable_thinking; llama.cpp, Garlic LLM, vLLM, Qwen3-style
+# models). Empty = don't send it. "on" or "off". A question's own think choice (--think, Think harder) flips it.
+enable_thinking = ""
+thinking_tokens = 0             # allowed: 0 to 32768; extra reply room for thinking (not added when it's off)
+
+# Optional: a program or another MCP server's tool instead of the server at base_url (README section 9d).
+#   backend = "cmd:python3 my_model.py"        a program: question on its input, answer on its output
+#   backend = "mcp:my-llm-server --stdio#ask"  another MCP server's tool
+backend = ""
+
+# Used when you have more than one server (README section 9e; the [servers.NAME] example is at the end):
+health_path = ""                # e.g. "/health": asked, without the key, before this server is used
+slots = 1                       # allowed: 1 to 16; questions this server works on at once
 
 [limits]
 # 0 = ask the server for its context window (llama.cpp /props or /v1/models), else use the fallback.
@@ -45,6 +63,8 @@ max_input_chars = 0             # allowed: 0 to 10000000
 data_dir = ""
 pause_seconds = 5               # allowed: 0 to 3600
 max_failures = 3                # allowed: 1 to 100
+slot_wait_seconds = 600         # allowed: 0 to 7200; how long a question waits for a free server
+slots_dir = ""                  # empty = the data folder's "slots"; programs that share it share the servers
 
 [wiki]
 # Optional: a Wikipedia .zim file for offline lookups. Easiest: run  garlic-queue wiki use "<path>"  and it fills
@@ -59,8 +79,42 @@ wiki_rounds = 3                 # allowed: 0 to 10
 log_level = ""
 
 [oracle]
-# Optional: the PS3 / Xbox 360 PowerPC Instruction Oracle (README section 9b). Its folder; empty = not used.
+# Optional: the PS3 / Xbox 360 PowerPC Instruction Oracle (README section 9b).
 oracle_dir = ""                 # empty = the console-oracle folder that comes with garlic-queue
 # Console addresses; empty = the ones saved by the oracle's builder. Keys: PS3_API_KEY / X360_API_KEY, never here.
 ps3_url = ""
 x360_url = ""
+oracle_rounds = 4               # allowed: 0 to 20; instructions the model may run per question (ask --consoles)
+
+[tools]
+# Which consoles' helper tools an AI agent sees over MCP (README section 10). A shorter tool list helps small models.
+tool_profile = "all"            # all, none, or any of xbox, x360, ps3 separated by commas, e.g. "x360,ps3"
+
+[match]
+# Optional: match_check, readable C++ for one recompiled function checked against the recompiled original
+# (README section 9f). Linux or macOS. Leave match_tool empty to leave it out.
+match_tool = ""                 # rexmatch.py
+match_sdk_include = ""          # the recompiler SDK's include folder
+match_image = ""                # optional: the game's in-memory image, so constants are the real ones
+match_compiler = "clang++"
+match_wrap = ""                 # optional: words put before each compile, e.g. a build queue ending in --
+match_cases = 20000             # allowed: 100 to 10000000; random inputs per check
+match_timeout_seconds = 1800    # allowed: 30 to 14400; for the compile, and again for the run
+
+# Optional: more servers beside the one above (README section 9e). Each question goes to a server that's free;
+# one that's off is skipped. Remove the # from the lines below and fill in your second server.
+# [servers.laptop]
+# base_url = "http://192.168.1.60:8080"
+# model = ""
+# api_key_env = "LAPTOP_KEY"        # or api_key_file = "laptop.key"; leave out if it needs no key
+# context_tokens = 0
+# health_path = "/health"
+# slots = 1
+# timeout_seconds = 900
+# enable_thinking = "on"
+# thinking_tokens = 2500
+# A server you plan to add but haven't set up yet: enabled = false keeps it listed (doctor, the window) and never
+# asked. Fill in base_url and set enabled = true when it answers.
+# [servers.desktop]
+# enabled = false
+# model = ""

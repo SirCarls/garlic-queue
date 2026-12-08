@@ -39,6 +39,12 @@ BLR = 0x4E800020
 
 # Which parts of the state an instruction touches (for readable JSON replies).
 VEC, FPU, GPR, CR, XER, VSCR, FPSCR = 1, 2, 4, 8, 16, 32, 64
+# MEM: the instruction reads or writes memory. Xbox 360 only. The console forces rA to its own 256-byte scratch
+# buffer and clamps rB (the offset) into it, so such an entry can only touch that buffer (see oracle_common.c).
+MEM = 128
+# Op.mem for MEM entries: the access size in the low 6 bits, plus
+MEM_SELF_ALIGN = 0x80  # the hardware itself aligns the address (vector loads and stores, dcbz) or reads nothing
+MEM_UNALIGNED_OK = 0x40  # the request may ask for an unaligned offset (integer loads and stores only)
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,7 @@ class Op:
     x360_only: bool = False
     formula: str = ""
     imm_names: tuple[str, ...] = field(default=())
+    mem: int = 0
 
     @property
     def key(self) -> str:
@@ -59,9 +66,11 @@ class Op:
 OPS: list[Op] = []
 
 
-def add(name, word, cls, formula="", imm=(), imm_names=(), x360=False):
+def add(name, word, cls, formula="", imm=(), imm_names=(), x360=False, mem=0):
     assert 0 <= word <= 0xFFFFFFFF, name
-    OPS.append(Op(name, word, tuple(imm), cls, x360, formula, tuple(imm_names)))
+    assert bool(mem) == bool(cls & MEM), name
+    assert not (cls & MEM) or x360, f"{name}: memory entries are Xbox 360 only"
+    OPS.append(Op(name, word, tuple(imm), cls, x360, formula, tuple(imm_names), mem))
 
 
 # --------------------------------------------------------------------------
@@ -257,6 +266,108 @@ for p in range(256):
 
 
 # --------------------------------------------------------------------------
+# Rotate-and-mask record forms (both consoles). Added at the end so every earlier op keeps its index.
+# --------------------------------------------------------------------------
+# M-form: rS (the RS field) is the rA input, the result goes to the RA field = rD. A word rotate works on the low
+# word doubled into 64 bits, so a wrapping mask (MB > ME) keeps rotated bits in the upper word, and CR0 compares all
+# 64 bits. Chosen cases: the aliases rotlwi. (MB 0, ME 31) and clrlwi. (SH 0, ME 31), shifts, and wrapping masks,
+# including the ones the recompiled games use (rlwinm. 1,0,30; rotlwi. 0; rlwinm. 0,24,22 and 0,23,5).
+# [ps3-oracle 2026-12-08]
+def m_form(prim, rs, ra, sh_or_rb, mb, me, rc):
+    return (prim << 26) | (rs << 21) | (ra << 16) | (sh_or_rb << 11) | (mb << 6) | (me << 1) | rc
+
+
+for sh, mb, me in ((0, 0, 31), (1, 0, 31), (8, 0, 31), (16, 0, 31), (24, 0, 31), (31, 0, 31),
+                   (0, 1, 31), (0, 16, 31), (0, 24, 31), (1, 0, 30), (4, 0, 27), (28, 4, 31), (16, 16, 31),
+                   (8, 0, 23), (31, 31, 31), (0, 0, 0), (0, 24, 22), (0, 23, 5), (8, 31, 0), (16, 16, 15),
+                   (4, 28, 3), (31, 1, 0)):
+    add("rlwinm.", m_form(21, RA, RD, sh, mb, me, 1), G, "rD = rotl32(rA, SH) & MASK(MB, ME), on the doubled word",
+        (sh, mb, me), ("sh", "mb", "me"))
+for mb, me in ((0, 31), (0, 30), (24, 22), (16, 15), (8, 23)):
+    add("rlwnm.", m_form(23, RA, RD, RB, mb, me, 1), G, "rD = rotl32(rA, rB & 31) & MASK(MB, ME), on the doubled word",
+        (mb, me), ("mb", "me"))
+
+
+# --------------------------------------------------------------------------
+# Xbox 360 additions, 2026-12-08 [console-oracles]. Appended so every earlier op keeps its index.
+# --------------------------------------------------------------------------
+# Carry forms that the table didn't have: CA and CR0 from the full 64-bit result (the 360 runs titles in 64-bit
+# mode). Register-only and valid on the PS3 too; kept 360-only so the PS3 app needs no reinstall for them (move them
+# to both consoles with the next PS3 table change).
+def d_form(prim, rt, ra, si):
+    return (prim << 26) | (rt << 21) | (ra << 16) | (si & 0xFFFF)
+
+
+for nm, prim, f in (("addic", 12, "rD = rA + SIMM, CA"), ("addic.", 13, "rD = rA + SIMM, CA, CR0"),
+                    ("subfic", 8, "rD = SIMM - rA, CA")):
+    for si in (0, 1, -1, 0x7FFF, -0x8000):
+        add(nm, d_form(prim, RD, RA, si), G, f, (si,), ("simm",), x360=True)
+for nm, xo, f in (("addze", 202, "rD = rA + CA"), ("addme", 234, "rD = rA + CA - 1"),
+                  ("subfze", 200, "rD = ~rA + CA"), ("subfme", 232, "rD = ~rA + CA - 1")):
+    for oe in (0, 1):
+        add(nm + ("o." if oe else "."), xo_form(xo, RD, RA, 0, oe, 1), G, f, x360=True)
+
+# Memory instructions (Xbox 360 only), run against the console's 256-byte scratch buffer: rA (r6) is always the
+# buffer's address (the request's rA is ignored and reported as 0) and rB (r7) is the offset into it, clamped so the
+# access stays inside and rounded down to the access size unless the request allows an unaligned offset for an
+# integer access. The buffer is 256-byte aligned, so it sits inside one 4 KB page and two 128-byte cache lines, and
+# an address's low bits are the offset's: lvsl/lvsr, lvlx/lvrx and dcbz results don't depend on where the program was
+# loaded. Loads put the result in rD (r5), fD (f1) or vD (v1); stores write rS = r5, fS = f1 or vS = v1.
+# Not included: update forms (they write rA), lmw/stmw and string instructions, lwarx/stwcx. and the other
+# reservation, cache-block and sync instructions except dcbz, and ldbrx (a Cell instruction Xenon may not have).
+MI = GPR | MEM
+MF = FPU | FPSCR | MEM
+MV = VEC | MEM
+INT_MEM = (("lbzx", 87, 1, MI, "rD = byte at EA"), ("lhzx", 279, 2, MI, "rD = halfword at EA"),
+           ("lhax", 343, 2, MI, "rD = sign-extended halfword at EA"), ("lwzx", 23, 4, MI, "rD = word at EA"),
+           ("lwax", 341, 4, MI, "rD = sign-extended word at EA"), ("ldx", 21, 8, MI, "rD = doubleword at EA"),
+           ("lhbrx", 790, 2, MI, "rD = byte-reversed halfword at EA"),
+           ("lwbrx", 534, 4, MI, "rD = byte-reversed word at EA"),
+           ("stbx", 215, 1, MI, "byte at EA = rS"), ("sthx", 407, 2, MI, "halfword at EA = rS"),
+           ("stwx", 151, 4, MI, "word at EA = rS"), ("stdx", 149, 8, MI, "doubleword at EA = rS"),
+           ("sthbrx", 918, 2, MI, "halfword at EA = rS, byte-reversed"),
+           ("stwbrx", 662, 4, MI, "word at EA = rS, byte-reversed"))
+for nm, xo, size, cls, f in INT_MEM:
+    add(nm, x_form(31, xo, RD, RA, RB), cls, f + " (EA = scratch + rB)", x360=True, mem=size | MEM_UNALIGNED_OK)
+for nm, xo, size, f in (("lfsx", 535, 4, "fD = (double)single at EA"), ("lfdx", 599, 8, "fD = double at EA"),
+                        ("stfsx", 663, 4, "single at EA = (float)fS"), ("stfdx", 727, 8, "double at EA = fS"),
+                        ("stfiwx", 983, 4, "word at EA = low word of fS")):
+    add(nm, x_form(31, xo, FD, RA, RB), MF, f + " (EA = scratch + rB)", x360=True, mem=size)
+for nm, xo, f in (("lvsl", 6, "vD = shift-left permute control for EA & 15 (no memory read)"),
+                  ("lvsr", 38, "vD = shift-right permute control for EA & 15 (no memory read)"),
+                  ("lvebx", 7, "vD byte EA&15 = byte at EA (other bytes as the hardware leaves them)"),
+                  ("lvehx", 39, "vD halfword = halfword at EA & ~1"), ("lvewx", 71, "vD word = word at EA & ~3"),
+                  ("lvx", 103, "vD = 16 bytes at EA & ~15"), ("lvxl", 359, "vD = 16 bytes at EA & ~15 (LRU hint)"),
+                  ("stvebx", 135, "byte at EA = vS byte EA&15"), ("stvehx", 167, "halfword at EA & ~1 from vS"),
+                  ("stvewx", 199, "word at EA & ~3 from vS"), ("stvx", 231, "16 bytes at EA & ~15 = vS"),
+                  ("stvxl", 487, "16 bytes at EA & ~15 = vS (LRU hint)"),
+                  ("lvlx", 519, "vD = bytes EA..end of its 16-byte block, shifted to the left, zero-filled"),
+                  ("lvrx", 551, "vD = bytes from the block start up to EA, shifted to the right, zero-filled"),
+                  ("stvlx", 647, "bytes EA..block end = the left bytes of vS"),
+                  ("stvrx", 679, "block start..EA-1 = the right bytes of vS"),
+                  ("lvlxl", 775, "lvlx with the LRU hint"), ("lvrxl", 807, "lvrx with the LRU hint"),
+                  ("stvlxl", 903, "stvlx with the LRU hint"), ("stvrxl", 935, "stvrx with the LRU hint")):
+    add(nm, x_form(31, xo, VD, RA, RB), MV, f + " (EA = scratch + rB)", x360=True, mem=16 | MEM_SELF_ALIGN)
+# VMX128 loads and stores: the VX128_1 form, extended opcode in bits 21-27 and 0b11 in bits 30-31, vD in bits 6-10
+# (its high bits in 28-29 are zero for v1). Words from binutils' VMX128 table (thirdparty/disasm/ppc-dis.c in the
+# ReXGlue SDK, VX128_1(4, xop)); checked by dev/agents/console-oracles/check_encodings.sh.
+for nm, xop, f in (("lvsl128", 3, "lvsl"), ("lvsr128", 67, "lvsr"), ("lvewx128", 131, "lvewx"),
+                   ("lvx128", 195, "lvx"), ("stvewx128", 387, "stvewx"), ("stvx128", 451, "stvx"),
+                   ("lvxl128", 707, "lvxl"), ("stvxl128", 963, "stvxl"), ("lvlx128", 1027, "lvlx"),
+                   ("lvrx128", 1091, "lvrx"), ("stvlx128", 1283, "stvlx"), ("stvrx128", 1347, "stvrx"),
+                   ("lvlxl128", 1539, "lvlxl"), ("lvrxl128", 1603, "lvrxl"), ("stvlxl128", 1795, "stvlxl"),
+                   ("stvrxl128", 1859, "stvrxl")):
+    add(nm, (4 << 26) | (VD << 21) | (RA << 16) | (RB << 11) | xop, MV, f"the VMX128 form of {f} (EA = scratch + rB)",
+        x360=True, mem=16 | MEM_SELF_ALIGN)
+# dcbz: Xenon's lines are 128 bytes; whether plain dcbz clears 32 or 128 bytes is what this checks. dcbz128 is the
+# L=1 form (binutils' dcbzl).
+add("dcbz", x_form(31, 1014, 0, RA, RB), MEM, "zero the cache block holding EA (EA = scratch + rB)", x360=True,
+    mem=1 | MEM_SELF_ALIGN)
+add("dcbz128", x_form(31, 1014, 1, RA, RB), MEM, "zero the 128-byte block holding EA (EA = scratch + rB)", x360=True,
+    mem=1 | MEM_SELF_ALIGN)
+
+
+# --------------------------------------------------------------------------
 # Edge values for random inputs (one source for the consoles' sweep generator,
 # oracle/sweep.py and tools/oracle_client.py). Changing them changes sweep hashes.
 F32_EDGE = (0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001,
@@ -281,6 +392,42 @@ def edge_tables_c() -> list[str]:
     return out
 
 
+# --------------------------------------------------------------------------
+# What the consoles may run. Every entry is checked by opcode before a header is written: register-only entries must
+# be arithmetic, logical, FPU or vector instructions (no loads or stores, branches, traps, system calls, cache, sync
+# or SPR/MSR instructions), and memory entries must be one of the listed loads, stores or dcbz, with rA = r6 and
+# rB = r7, the registers the runner points at its scratch buffer.
+# --------------------------------------------------------------------------
+REGISTER_PRIMARIES = {4, 5, 6, 8, 12, 13, 21, 23, 31, 59, 63}
+INT_XO9_OK = {266, 10, 138, 40, 8, 136, 104, 235, 233, 491, 459, 489, 457, 75, 11, 73, 9, 202, 234, 200, 232}
+INT_XO10_OK = {26, 58, 954, 922, 986, 24, 536, 792, 27, 539, 794, 28, 444, 316, 824}
+MEM_XO10_OK = {87, 279, 343, 23, 341, 21, 790, 534, 215, 407, 151, 149, 918, 662, 535, 599, 663, 727, 983,
+               6, 38, 7, 39, 71, 103, 359, 135, 167, 199, 231, 487, 519, 551, 647, 679, 775, 807, 903, 935, 1014}
+VX128_1_XOP_OK = {3, 67, 131, 195, 387, 451, 707, 963, 1027, 1091, 1283, 1347, 1539, 1603, 1795, 1859}
+
+
+def check_safe(ops: list[Op]) -> None:
+    for o in ops:
+        w, prim = o.word, o.word >> 26
+        ra, rb = (w >> 16) & 31, (w >> 11) & 31
+        if o.cls & MEM:
+            if prim == 31:
+                ok = ((w >> 1) & 0x3FF) in MEM_XO10_OK and not (w & 1)
+            else:
+                ok = prim == 4 and (w & 0x7F3) in VX128_1_XOP_OK
+            if not ok or ra != RA or rb != RB or not o.x360_only:
+                raise SystemExit(f"{o.key}: not an allowed memory instruction on r6/r7 (0x{w:08x})")
+            continue
+        if prim not in REGISTER_PRIMARIES:
+            raise SystemExit(f"{o.key}: primary opcode {prim} isn't a register-only group (0x{w:08x})")
+        if prim == 31 and ((w >> 1) & 0x1FF) not in INT_XO9_OK and ((w >> 1) & 0x3FF) not in INT_XO10_OK:
+            raise SystemExit(f"{o.key}: opcode 31 form 0x{w:08x} isn't on the register-only list")
+        if prim == 4 and (w & 0xF) == 3:
+            raise SystemExit(f"{o.key}: 0x{w:08x} decodes as a VMX128 load or store")
+        if not o.x360_only and prim in (5, 6):
+            raise SystemExit(f"{o.key}: VMX128 in the PS3 table")
+
+
 def table(target: str) -> list[Op]:
     if target not in ("ps3", "x360"):
         raise ValueError("target must be ps3 or x360")
@@ -291,7 +438,7 @@ def table_hash(ops: list[Op]) -> str:
     """Identifies the op table and the sweep generator's tables: both sides must match."""
     h = hashlib.sha256()
     for i, o in enumerate(ops):
-        h.update(f"{i}:{o.key}:{o.word:08x}:{o.cls}\n".encode())
+        h.update(f"{i}:{o.key}:{o.word:08x}:{o.cls}{f':m{o.mem}' if o.mem else ''}\n".encode())
     h.update(repr((F32_EDGE, F64_EDGE, INT_EDGE, "sweep-v1")).encode())
     return h.hexdigest()[:16]
 
@@ -352,6 +499,7 @@ def gen_page_header(html: str) -> str:
 def gen_header(target: str) -> str:
     ops = table(target)
     check_unique(ops)
+    check_safe(ops)
     th = table_hash(ops)
     lines = [
         f"/* Generated by oracle/ops_table.py for {target}. Do not edit. */",
@@ -370,7 +518,7 @@ def gen_header(target: str) -> str:
     ]
     for o in ops:
         imm = list(o.imm) + [0] * (2 - len(o.imm))
-        lines.append(f'  {{"{o.name}", {len(o.imm)}, {{{imm[0]}, {imm[1]}}}, {o.cls}, 0x{o.word:08x}u}},')
+        lines.append(f'  {{"{o.name}", {len(o.imm)}, {{{imm[0]}, {imm[1]}}}, {o.cls}, 0x{o.word:08x}u, {o.mem}}},')
     lines += ["};", "", "/* Two words per op: the instruction, then blr. Compiled in; never written at run time. */",
               "#ifndef ORACLE_HOST_TEST", "__asm__(", '  ".section .text\\n"', '  ".p2align 4\\n"',
               '  ".globl oracle_snippets\\n"', '  "oracle_snippets:\\n"']

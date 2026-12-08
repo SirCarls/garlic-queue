@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 #define TVUI_MAX_BUTTONS 10
-#define TVUI_MAX_LINES   10
+#define TVUI_MAX_LINES   14
 #define TVUI_LINE_LEN    100
 
 /* Keys other than printable ASCII. */

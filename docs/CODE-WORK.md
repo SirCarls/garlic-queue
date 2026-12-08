@@ -314,6 +314,26 @@ model is handy for "what is this doing" questions, but **it often gets arithmeti
 
 - Record whether it was right (section 13). After a few dozen checks, the tally tells you how far to trust it.
 
+**Tools that compute instead of guessing.** An agent app connected to garlic-queue (section 12) also gets small
+tools for porting console code. They need no model and nothing leaves your PC. The `tool_profile` setting (or
+`garlic-queue mcp --profile x360`) lists only the ones for the consoles you work on (`xbox`, `x360`, `ps3`), which
+keeps the tool list short for small models:
+
+| Tool | What it does | How far to trust it |
+|---|---|---|
+| `x87_eval` | Runs one x87 instruction (add, sub, mul, div, sqrt, sin, cos, atan2, round to single, round to integer) on your PC's own FPU under a control word you pick: `0x027F` is what Original Xbox games use (53-bit precision), `0x007F` is 24-bit, `0x037F` is 64-bit, and `0x0E7F` chops (what MSVC's `(int)` casts do). Inputs are loaded at their own width, as a game's code loads them: `0x` and 8 hex digits is a float, 16 a double, 20 an 80-bit value (a decimal number is a double), so a denormal or signaling-NaN input shows in the flags as it would on the console. Answers with the double, the 80-bit register value and the status flags. | Real hardware: the same x87 unit as the Original Xbox's Pentium III. + - * / and sqrt are exact everywhere; sin, cos and atan2 can differ in the last bits between CPU makers and generations, and the answer names your PC's maker. Needs an x86 PC and gcc or clang once, to build its helper. |
+| `mem32_to_64` | `addr`: a guest address plus an offset, wrapped to 32 bits, masked (`0x1FFFFFFF` drops the Xbox 360's mirror bits) and added to your host base. `struct`: a C struct's field offsets with 4-byte and 8-byte pointers, and which fields move. | Plain arithmetic, with MSVC's alignment rules (what the Xbox and Xbox 360 compilers use). |
+| `vmx128_eval` | A few Xbox 360 VMX128 instructions: `vmsum3fp`, `vmsum4fp`, `vpermwi128`, `vrlimi128`, and packing and unpacking a D3DCOLOR. | A software model of what the Xenia emulator and the ReXGlue recompiler do, not the console. For the console's own bits, use `oracle_exec` with the instruction oracle (README section 9b). |
+| `ppc_decode` (x360, ps3) | `rotate`: rlwinm, rlwimi, rlwnm and the rld* family (or their short forms such as `slwi`, `extrwi`) as a mask and a plain C expression, with results for your values. `lis_pair`: an `lis` plus `addi`/`ori`/load pair as the full address, or an address split both ways. `branch`: BO/BI (or an instruction word) as a plain condition, the mnemonic and the target. `bits`: a bit field in IBM or LSB numbering. | Checked against the ReXGlue recompiler's own expressions on all 113,664 rotate cases, a separate model written from the Power ISA, and LLVM's branch names. |
+| `compiler_idiom` (all) | `magic_div`: a multiply-high division (x86 `imul`/`mul`, PowerPC `mulhw`/`mulhwu` plus shifts and the sign fix) as `x / d`, with a proof that it's exact for every input, a sampled check and the `%` form; or the other way, the multiplier for a divisor. `jumptable`: a switch table's entries (absolute or relative, 8 to 32 bits, with an index table) as each case's target. | The proof is the Granlund-Montgomery bound, cross-checked by trying every input at small widths; known answers from clang and GCC output for x86, PowerPC and PowerPC 64. |
+| `value_decode` (all) | `float`: half, single, double and x87 80-bit values both ways, with the class, exact decimal and nearest bits in the other formats. `packed`: D3DCOLOR and the vertex formats (UBYTE4N, SHORT2N, DEC3N, HALF2 and others). `hash`: CRC-32 variants, FNV-1/1a, djb2, sdbm, Jenkins and Java's hash of a string, and which one gives a value you found. `demangle`: MSVC C++ names (Xbox, Xbox 360, PC); GCC names through `c++filt` if you have it. | Floats checked against Python and every half value; hashes against published check values; the demangler agrees with LLVM's on 431 of 432 names (the other is a hashed name nothing can recover). |
+| `xbox_exe` (xbox, x360) | `header`: an Original Xbox `.xbe` (entry point and kernel thunk decoded with the retail, debug or Chihiro key, title, sections, kernel imports) or an Xbox 360 `.xex` header (flags, entry point, base, imports, title ID; nothing decrypted). `xor`: decode raw entry and thunk values. `kernel`: Original Xbox kernel export ordinal to name and back. `addr`: an XBE address to a file offset and back. | Retail and debug keys confirmed in four public sources, Chihiro in one (the answer says so); kernel names confirmed in two for ordinals 1 to 366 and 374 to 378. Reads only the header, read-only. |
+
+With `tool_profile = xbox` only, the PS3 and Xbox 360 are never offered for questions (their PowerPC results aren't x87 results), `on=xbox` in a console request is refused instead of meaning the 360, and `compiler_idiom` defaults to x86 and little-endian; with other profiles a jump table read from bytes says which byte order it assumed.
+
+A quick check that x87_eval really switches precision: `1.0 / 0x3fefffffffffffff` gives `0x3ff0000000000001` with
+`0x027F` and `0x3ff0000000000000` with `0x037F` (1.0 / 3.0 is the same under both, so it proves nothing).
+
 ## 11. Other code jobs
 
 The same three tasks cover most code work:

@@ -6,7 +6,8 @@
 # It runs the copy of garlic-queue next to this file with your Python 3.11 or newer.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 python=""
-for candidate in python3 python; do
+# Plain python3 first; then versioned names, for systems whose new enough Python is only python3.12 and so on.
+for candidate in python3 python python3.14 python3.13 python3.12 python3.11; do
     if command -v "$candidate" >/dev/null 2>&1 &&
        "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
         python=$candidate

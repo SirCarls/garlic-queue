@@ -78,6 +78,21 @@ should be under a quarter of the question budget.
 | `max_reply_tokens` | 1500 | 16 to 32768 | must also leave room in the context window (see the rule below) |
 | `strip_thinking` | true | true or false | |
 | `reasoning_effort` | empty | empty, none, minimal, low, medium, high | empty = not sent; thinking uses reply tokens, so raise `max_reply_tokens` when it's on |
+| `enable_thinking` | empty | empty, on, off (true and false work too) | empty = not sent; the model's own template switch |
+| `thinking_tokens` | 0 | 0 to 32768 | added to every request's reply tokens unless thinking is off; counts against the context window like `max_reply_tokens` |
+| `api_key_file` | empty | a file | first line is the key; used only when the `api_key_env` variable is unset |
+| `server_name` | empty | up to 24 characters | |
+| `backend` | empty | `cmd:...`, `mcp:...#tool[#argument]`, `openai:address[#model]` | README section 9d |
+| `health_path` | empty | empty, or a plain path starting with `/` (no `?`, `#` or spaces) | |
+| `slots` | 1 | 1 to 16 | per server |
+| `slot_wait_seconds` | 600 | 0 to 7200 | |
+| `retries` | 0 | 0 to 3 | per server too: after an HTTP 503 or a dropped connection |
+| `top_p` | 0 (not sent) | 0.0 to 1.0 | per server: pick only from the likeliest words adding up to this share |
+| `top_k` | 0 (not sent) | 0 to 1000 | per server: pick only from this many likeliest words |
+| `presence_penalty` | 0 (not sent) | -2.0 to 2.0 | per server: above 0 discourages repeating itself |
+| heat report (`thermal_path`) | off | read at most every 15 s | per server: a stopped laptop is skipped, a slowed one asked after cooler ones |
+| `slots_dir` | `slots` in the data folder | a folder you can write to | |
+| `[servers.NAME]` | none | name: a letter, then up to 31 letters, digits, `-` or `_`; not `main` | may set only the per-server settings listed in README section 9e; each is checked with the same limits as above |
 | `context_tokens` | 0 | 0, or 512 to 1048576 | 0 = ask the server |
 | `fallback_context_tokens` | 4096 | 512 to 1048576 | |
 | `chars_per_token` | 3.5 | 1.0 to 8.0 | lower = more cautious |
@@ -89,6 +104,19 @@ should be under a quarter of the question budget.
 | `wiki_zim` | empty (off) | a `.zim` file | `garlic-queue wiki use` checks and sets it |
 | `wiki_max_chars` | 4000 | 200 to 100000 | per article looked up |
 | `wiki_rounds` | 3 | 0 to 10 | lookups per question |
+| `oracle_rounds` | 4 | 0 to 20 | instructions the model may run on the consoles per question (`ask --consoles`) |
+| `tool_profile` | `all` | `all`, `none`, or `xbox`, `x360`, `ps3` comma-separated | helper tools listed to MCP agents |
+| `match_cases` | 20000 | 100 to 10000000 | random inputs `match_check` runs each candidate on (an agent may ask for 1 to 10000000) |
+| `match_timeout_seconds` | 1800 | 30 to 14400 | for the compile, and again for the run, of one `match_check` |
+| `match_check` candidate | | at most 200,000 characters | one function's C++ |
+
+**Lookups and console runs always fit.** With `--wiki` or `--consoles` the conversation grows with every result.
+garlic-queue keeps it inside the same budget as above: room for the model's next request (420 characters) and a
+closing "answer now" message is always kept free, each result is cut to the room left (and to half of it while
+more uses are allowed), and a result that would be shorter than 300 characters isn't fetched at all: the model is
+told to answer instead. If the helpers' instructions alone wouldn't leave room for one result, the question is
+asked without them. So `wiki_max_chars`, `wiki_rounds` and `oracle_rounds` can't make a question too large; on a
+small model they just mean shorter excerpts.
 
 **The rule that ties them together:** `max_reply_tokens + safety_margin_tokens` must be **less than** the context
 window (`context_tokens`, or `fallback_context_tokens` when that is 0). Otherwise no question would fit, and
@@ -105,6 +133,7 @@ Environment variables (`GARLIC_QUEUE_TIMEOUT`, `GARLIC_QUEUE_CONTEXT_TOKENS`, ..
 |---|---|---|
 | `ask --max-tokens` | `max_reply_tokens` | 16 to 32768 |
 | `ask --think`, `add --think` | the `reasoning_effort` setting | `none`, `minimal`, `low`, `medium`, `high` |
+| `ask --server` | any free server | `main` or a `[servers.NAME]` name |
 | `add --priority` | 0 | -1000 to 1000 (higher runs first within its track) |
 | `add --track` | `main` | 1 to 40 characters: letters, digits, `-`, `_`, `.` |
 | `add --max-passes` | 5 | 1 to 50 |
@@ -147,7 +176,9 @@ These aren't settings; they keep things fast and tidy.
 
 | What | Limit |
 |---|---|
-| Requests at a time | one (the runner works one request, saves, then moves on) |
+| Requests at a time | one per free server slot: one with a single server, more with `slots` or `[servers.NAME]` (README section 9e) |
+| Server health answers | asked with a 3-second limit; "on" is trusted for 30 seconds, "off" for 60 |
+| Backends inside backends | 3 levels (a backend that runs garlic-queue that runs a backend...), then refused |
 | Runners per data folder | one; a running runner signs its lock at least every 30 seconds while waiting; a crashed runner's lock clears itself after 10 minutes (or twice `timeout_seconds`, whichever is longer) |
 | Failures before a job is marked `failed` | `max_failures` in a row; any successful request resets the count |
 | Log triage: lines sent to the model | at most 120 (plus `...` lines marking gaps), chosen in this order: 2 lines around each FAIL match, then around each WARN match, then the last 20, then the first 5 |
@@ -157,7 +188,8 @@ These aren't settings; they keep things fast and tidy.
 | Tally: topic text | 200 characters |
 | Tally: verdict note | 80 characters |
 | Wiki: article title asked for | 200 characters |
-| Wiki: redirects followed | 5 in a row |
+| Wiki: redirects followed | 10 in a row |
+| Wiki: articles per request | 3 (`WIKI_LOOKUP: A | what; B | what; C | what`) |
 | Wiki: article text per question | each excerpt is cut so the whole conversation stays inside the question budget; when nothing more fits, the model is told to answer with what it has |
 
 ---

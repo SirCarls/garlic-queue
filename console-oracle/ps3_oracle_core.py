@@ -83,6 +83,27 @@ XELL_FIRST = ("updflash.bin", "updxell.bin", "kboot.conf", "xenon.z", "vmlinux")
 PEER_PRESSURE_RELEASES = "https://github.com/grimdoomer/Xbox360PeerPressure/releases"
 # Rock Band Blitz demo, the game Peer Pressure's installer starts from (its title ID on the 360).
 RBB_TITLE_DIR = ("Content", "0000000000000000", "5841122D")
+# Bad Update stick from the user's own downloads (README "Bad Update"); see x360/badupdate/ABOUT.md.
+BADUPDATE_DIR = X360_DIR / "badupdate"
+
+
+def usb_filesystem(path: Path) -> str:
+    """The file system type of the drive holding path ("vfat" for FAT32 on Linux), or "" if this system can't say.
+    Reads /proc/mounts only: nothing is mounted, checked or changed."""
+    try:
+        target = str(path.resolve())
+        best, fs = "", ""
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt = parts[1].replace("\\040", " ")
+                if (target == mnt or target.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best):
+                    best, fs = mnt, parts[2]
+        return fs
+    except OSError:
+        return ""
 # Host build tools for the cross compiler, installed into the portable runtime (conda-forge).
 HOST_ONLY_VARS = ("CPPFLAGS", "LDFLAGS", "CC", "CXX")  # for building the cross compiler, not libxenon
 X360_TOOLCHAIN_PKGS = ("gcc", "gxx", "make", "bison", "flex", "texinfo", "wget", "patch", "m4", "diffutils",
@@ -165,6 +186,10 @@ MAIN_C_TEMPLATE = r"""#include <stdio.h>
 #include <io/pad.h>
 #include <io/kb.h>
 #include <io/mouse.h>
+#include <usb/usb.h>
+#include <sys/file.h>
+#include <sys/thread.h>
+#include <stdarg.h>
 #include "build_config.h"
 #include "tinyexpr.h"
 #include "oracle_common.h"
@@ -186,6 +211,7 @@ MAIN_C_TEMPLATE = r"""#include <stdio.h>
 #define MAX_PAREN_DEPTH  16
 #define MAX_RECV_CHUNKS  1024
 #define CHUNK_TIMEOUT_MS 250
+#define CLOSE_WAIT_MS    250   /* how long a finished connection waits for the client to close first */
 #define MAX_REQ_MS       5000
 #define MAX_STRUCT_FMT   32
 #define MAX_STRUCT_BYTES 128
@@ -199,6 +225,10 @@ typedef union {
 } __attribute__((aligned(16))) vmx_reg_t;
 
 static int app_running = 1;
+/* Where the main loop is, for the watchdog in the diagnostic trace (see trace() below). */
+static const char *volatile loop_stage = "startup";
+static volatile u32 loop_turns = 0, renders = 0, presents = 0;
+static void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int server_fd = -1;
 static int server_active = 0;
 static int current_port = DEFAULT_PORT;
@@ -207,6 +237,22 @@ static int blocked_count = 0;
 static int dirty = 1;
 static char api_key[64] = DEFAULT_API_KEY;
 static char last_status[80] = "Ready.";
+/* The last few calls, newest first, for the TV screen: "#12  network     fadds -> 3.5". How each call
+ * arrived is named, never the caller's address, and keys are never shown. */
+#define RECENT_CALLS 5
+static char recent_calls[RECENT_CALLS][TVUI_LINE_LEN];
+static int recent_count = 0;
+static const char *call_via = "network";
+
+static void recent_push(const char *what, int status) {
+    for (int k = RECENT_CALLS - 1; k > 0; k--) memcpy(recent_calls[k], recent_calls[k - 1], TVUI_LINE_LEN);
+    if (status == 200)
+        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-5d %-10s %s", req_count, call_via, what);
+    else
+        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-5d %-10s %s (error %d)", req_count, call_via, what, status);
+    if (recent_count < RECENT_CALLS) recent_count++;
+    dirty = 1;
+}
 static char ps3_ip[64] = "Checking LAN...";
 static uint32_t my_ip, my_mask; /* host order; 0 until known */
 
@@ -224,15 +270,18 @@ static btlink_t bt;           /* Bluetooth link, see poll_keyboards */
 static int bt_port = -1;      /* keyboard port that announced itself as the link, or -1 */
 static int bt_session = 0;    /* the link sent the right key */
 static unsigned bt_requests = 0;
-static int show_key = 0;
 static char test_msg[TVUI_LINE_LEN] = "";
 static uint32_t test_color = 0;
-enum { B_SERVER, B_PORT_DOWN, B_PORT_UP, B_SAVE, B_KEY, B_SELFTEST, B_SPEED, B_EXIT };
+enum { B_SERVER, B_PORT_DOWN, B_PORT_UP, B_SAVE, B_SELFTEST, B_SPEED, B_EXIT };
 
+/* Set when the PS button menu closes: the pads start fresh and the whole picture is drawn again. */
+static volatile int menu_closed = 0;
 static void sysutil_cb(u64 status, u64 param, void *userdata) {
     (void)param;
     (void)userdata;
+    trace("system event 0x%04x", (unsigned)status);
     if (status == SYSUTIL_EXIT_GAME) app_running = 0;
+    if (status == SYSUTIL_MENU_CLOSE || status == SYSUTIL_DRAW_END) menu_closed = 1;
 }
 
 const char *oracle_model(void) {
@@ -310,19 +359,14 @@ static void fb_fill(void *ctx, int x, int y, int w, int h, uint32_t rgb) {
 }
 
 static void update_panel(void) {
-    size_t klen = strlen(api_key);
-    char key_txt[72] = "****";
-    if (show_key) snprintf(key_txt, sizeof(key_txt), "%s", api_key);
-    else if (klen >= 6) snprintf(key_txt, sizeof(key_txt), "%.4s...%s  (K shows it)", api_key, api_key + klen - 2);
     int i = 0;
     tvui_set_line(&ui, i++, TVUI_CYAN, "Open on your PC : http://%s:%d/", ps3_ip, current_port);
+    /* The key is never put on the TV, not even in part: the screen may be filmed or streamed. */
     tvui_set_line(&ui, i++, server_active ? TVUI_GREEN : TVUI_RED, "Server         : %s",
-                  server_active ? "running (your subnet only, key required)" : "stopped");
-    tvui_set_line(&ui, i++, TVUI_TEXT, "Port           : %d", current_port);
-    tvui_set_line(&ui, i++, show_key ? TVUI_YELLOW : TVUI_TEXT, "Key            : %s", key_txt);
+                  server_active ? "running (subnet only, key needed, never shown)" : "stopped");
     tvui_set_line(&ui, i++, TVUI_TEXT, "Instructions   : %u (table %.12s)", oracle_num_ops, oracle_table_hash);
-    tvui_set_line(&ui, i++, TVUI_TEXT, "Requests       : %d   refused: %d", req_count, blocked_count);
-    tvui_set_line(&ui, i++, TVUI_MUTED, "Last           : %s", last_status);
+    tvui_set_line(&ui, i++, TVUI_TEXT, "Calls          : %d   refused: %d   last: %s", req_count, blocked_count,
+                  last_status);
     if (bt_port >= 0)
         tvui_set_line(&ui, i++, bt_session ? TVUI_GREEN : TVUI_YELLOW, "Bluetooth link : keyboard %d, %s, %u requests",
                       bt_port + 1, bt_session ? "key accepted" : "waiting for the key", bt_requests);
@@ -334,21 +378,27 @@ static void update_panel(void) {
         tvui_set_line(&ui, i++, TVUI_GREEN, "BT adapter     : %s, %u requests", bta_status(), bk.requests);
     else
         tvui_set_line(&ui, i++, bta_state() == 0 ? TVUI_MUTED : TVUI_YELLOW, "BT adapter     : %s", bta_status());
+    tvui_set_line(&ui, i++, TVUI_CYAN, "Recent calls (newest first):");
+    if (recent_count == 0) tvui_set_line(&ui, i++, TVUI_MUTED, "  none yet");
+    for (int k = 0; k < recent_count; k++)
+        tvui_set_line(&ui, i++, k == 0 ? TVUI_GREEN : TVUI_TEXT, "  %s", recent_calls[k]);
     ui.nlines = i;
     tvui_set_label(&ui, B_SERVER, server_active ? "Stop server" : "Start server");
-    tvui_set_label(&ui, B_KEY, show_key ? "Hide key" : "Show key");
     if (test_msg[0]) tvui_set_note(&ui, test_color, "%s", test_msg);
     if (ui.dirty) dirty = 1;
 }
 
 static void render_ui(void) {
+    loop_stage = "redraw: waiting for the last flip";
     if (!first_fb) {
         while (gcmGetFlipStatus() != 0) usleep(200);
     }
+    loop_stage = "redraw: drawing";
     u32 *fb = fb_buf[cur_fb];
     tvui_canvas_t c = {fb_fill, fb, fb_w, fb_h};
     tvui_draw(&ui, &c);
 
+    loop_stage = "redraw: flipping";
     gcmResetFlipStatus();
     while (gcmSetFlip(gcm_ctx, cur_fb) != 0) usleep(200);
     rsxFlushBuffer(gcm_ctx);
@@ -357,6 +407,20 @@ static void render_ui(void) {
     cur_fb ^= 1;
     first_fb = 0;
     dirty = 0;
+    renders++;
+}
+
+/* Shows the last picture again. The PS3 only shows its own menu (the PS button) and only feels alive while
+ * the program keeps handing pictures to the TV; drawing just when something changed left the console looking
+ * frozen. Never waits: if the last flip isn't done yet, it tries again on a later turn. */
+static int present_again(void) {
+    if (first_fb || gcmGetFlipStatus() != 0) return 0;
+    gcmResetFlipStatus();
+    if (gcmSetFlip(gcm_ctx, cur_fb ^ 1) != 0) return 0;
+    rsxFlushBuffer(gcm_ctx);
+    gcmSetWaitFlip(gcm_ctx);
+    presents++;
+    return 1;
 }
 
 static void refresh_ip(void) {
@@ -472,8 +536,24 @@ static void normalize_expr(char *expr) {
 static uint8_t link_out[BUF_SIZE + 2048];
 static size_t link_out_len;
 
+/* Ends a network connection without the console keeping it. The side that closes first holds the connection
+ * (TIME_WAIT) for about a minute. Closing first after every reply, a burst of a few hundred requests left every
+ * new request dropped unanswered for about a minute (most likely the PS3's small network memory full of those
+ * connections). So after the reply the app waits briefly for the client to close its side (clients close once they
+ * have read Content-Length bytes) and closes after it; with a client that keeps the connection open past
+ * CLOSE_WAIT_MS it closes anyway, as before. [ps3-oracle 2026-12-08] */
 static void client_close(int fd) {
-    if (fd != LINK_CLIENT) close(fd);
+    if (fd == LINK_CLIENT) return;
+    struct timeval start;
+    gettimeofday(&start, NULL);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 50 * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char sink[256];
+    while (elapsed_ms(&start) < CLOSE_WAIT_MS) {
+        int n = recv(fd, sink, sizeof(sink), 0);   /* > 0: leftover bytes; < 0: nothing yet (or an error) */
+        if (n == 0) break;                         /* the client closed: closing now keeps nothing here */
+    }
+    close(fd);   /* a normal close either way: a reset could reach a client still reading */
 }
 
 static void send_all(int fd, const char *data, size_t len) {
@@ -494,6 +574,8 @@ static void send_all(int fd, const char *data, size_t len) {
     }
 }
 
+/* PSL1GHT's printf has no C99 size formats: "%zu" comes out as the letters "zu" (a Content-Length a client
+ * can't read, so it had to read until the app closed). Sizes go out as %lu with a cast. [ps3-oracle 2026-12-08] */
 static void send_json(int client, int status, const char *body) {
     char header[320];
     const char *st = (status == 200) ? "OK" :
@@ -508,8 +590,8 @@ static void send_json(int client, int status, const char *body) {
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
         "X-Content-Type-Options: nosniff\r\n"
         "Cache-Control: no-store\r\n"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-        status, st, blen);
+        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+        status, st, (unsigned long)blen);
     if (hlen > 0) send_all(client, header, (size_t)hlen);
     send_all(client, body, blen);
 }
@@ -522,8 +604,8 @@ static void send_html(int client, const uint8_t *html, size_t blen) {
         "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
         "connect-src 'self'; frame-ancestors 'none'\r\n"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-        blen);
+        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+        (unsigned long)blen);
     if (hlen > 0) send_all(client, header, (size_t)hlen);
     send_all(client, (const char *)html, blen);
 }
@@ -534,8 +616,8 @@ static void send_reply(int client, const oracle_reply_t *r) {
     int hlen = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
         "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-        r->status, st, r->ctype, r->len);
+        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+        r->status, st, r->ctype, (unsigned long)r->len);
     if (hlen > 0) send_all(client, header, (size_t)hlen);
     send_all(client, (const char *)r->body, r->len);
 }
@@ -863,13 +945,13 @@ static void handle_be_struct(int client, const char *body) {
     int nbytes = parse_hex_any(hex, raw, sizeof(raw));
     if (nbytes < 0 || (size_t)nbytes != need) {
         char err[128];
-        snprintf(err, sizeof(err), "{\"error\":\"Byte length mismatch: fmt needs %zu bytes, got %d\"}", need, nbytes);
+        snprintf(err, sizeof(err), "{\"error\":\"Byte length mismatch: fmt needs %lu bytes, got %d\"}", (unsigned long)need, nbytes);
         send_json(client, 400, err);
         return;
     }
 
     char resp[1536];
-    int pos = snprintf(resp, sizeof(resp), "{\"endian\":\"big\",\"bytes\":%zu,\"values\":[", need);
+    int pos = snprintf(resp, sizeof(resp), "{\"endian\":\"big\",\"bytes\":%lu,\"values\":[", (unsigned long)need);
     size_t off = 0;
     int first = 1;
 
@@ -895,7 +977,7 @@ static void handle_be_struct(int client, const char *body) {
     }
     snprintf(resp + pos, sizeof(resp) - (size_t)pos, "]}");
     send_json(client, 200, resp);
-    snprintf(last_status, sizeof(last_status), "/be-struct %zuB OK", need);
+    snprintf(last_status, sizeof(last_status), "/be-struct %luB OK", (unsigned long)need);
 }
 
 static int net_served = 0; /* set when poll_network took a connection */
@@ -917,16 +999,18 @@ static void poll_network(void) {
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     if (!oracle_peer_allowed(ntohl(peer.sin_addr.s_addr), my_ip, my_mask)) {
-        blocked_count++; dirty = 1; close(client); return;
+        blocked_count++; dirty = 1; client_close(client); return;
     }
 
     static char buf[BUF_SIZE];
+    loop_stage = "network: reading a request";
     int n = recv_http_request(client, buf, sizeof(buf));
-    if (n == -2) { send_json(client, 413, "{\"error\":\"Request too large\"}"); close(client); return; }
-    if (n == -3) { send_json(client, 400, "{\"error\":\"Invalid Content-Length or chunked unsupported\"}"); close(client); return; }
-    if (n == -4) { send_json(client, 411, "{\"error\":\"Content-Length header required\"}"); close(client); return; }
-    if (n == -5) { send_json(client, 400, "{\"error\":\"Incomplete HTTP request body or timeout\"}"); close(client); return; }
-    if (n <= 0) { close(client); return; }
+    if (n == -2) { send_json(client, 413, "{\"error\":\"Request too large\"}"); client_close(client); return; }
+    if (n == -3) { send_json(client, 400, "{\"error\":\"Invalid Content-Length or chunked unsupported\"}"); client_close(client); return; }
+    if (n == -4) { send_json(client, 411, "{\"error\":\"Content-Length header required\"}"); client_close(client); return; }
+    if (n == -5) { send_json(client, 400, "{\"error\":\"Incomplete HTTP request body or timeout\"}"); client_close(client); return; }
+    if (n <= 0) { client_close(client); return; }
+    loop_stage = "network: answering a request";
     process_request(client, buf, n, ntohl(peer.sin_addr.s_addr));
 }
 
@@ -977,11 +1061,11 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
     }
 
     if (strncmp(buf, "GET /api/status ", 16) == 0) {
-        char st_resp[512];
+        char st_resp[768];
         snprintf(st_resp, sizeof(st_resp),
             "{\"ip\":\"%s\",\"port\":%d,\"running\":%s,\"requests\":%d,\"blocked\":%d,"
             "\"endian\":\"big\",\"arch\":\"Cell PPU64 + VMX\",\"model\":\"%s\",\"last_status\":\"%s\","
-            "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u}}",
+            "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u,\"sweep_masks\":true}}",
             ps3_ip, current_port, server_active ? "true" : "false",
             req_count, blocked_count, oracle_model(), last_status, oracle_target, oracle_table_hash, oracle_num_ops);
         send_json(client, 200, st_resp);
@@ -991,6 +1075,9 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
 
     req_count++;
     dirty = 1;
+    char status_before[sizeof(last_status)];
+    memcpy(status_before, last_status, sizeof(last_status));
+    oracle_last_call[0] = '\0';
     {
         oracle_reply_t orr;
         size_t body_len = (size_t)n - (size_t)(body - buf);
@@ -1007,6 +1094,8 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
                 }
             }
             snprintf(last_status, sizeof(last_status), "oracle %s -> %d", pathtxt, orr.status);
+            /* The list lists instruction calls; GET /ops and /ops-list are the PC checking what's here. */
+            if (strncmp(buf, "GET ", 4) != 0) recent_push(oracle_last_call[0] ? oracle_last_call : pathtxt, orr.status);
             client_close(client);
             return;
         }
@@ -1084,6 +1173,15 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
     } else {
         send_json(client, 404, "{\"error\":\"Unknown endpoint or oversized field\"}");
     }
+    if (strcmp(status_before, last_status) != 0) recent_push(last_status, 200);
+    else {
+        /* Nothing new to say means the request was refused (bad field, bad expression, unknown path). */
+        char what[25] = {0};
+        const char *pth = strchr(buf, ' ');
+        for (int k = 0; pth && pth[k + 1] && pth[k + 1] != ' ' && k < 24; k++)
+            what[k] = isalnum((unsigned char)pth[k + 1]) || strchr("/-_", pth[k + 1]) ? pth[k + 1] : '?';
+        recent_push(what, 400);
+    }
     client_close(client);
 }
 
@@ -1112,8 +1210,10 @@ static void serve_link(link_t *l, size_t (*rd)(uint8_t *, size_t)) {
             off += used;
             if (!ready) continue;
             link_out_len = 0;
+            call_via = l == &lk ? "USB cable" : "BT adapter";
             process_request(LINK_CLIENT, (char *)l->req, (int)l->req_len, 0); /* 0: not a network address */
             link_reply(l, link_out, link_out_len, NULL, 0);
+            call_via = "network";
         }
     }
 }
@@ -1141,7 +1241,6 @@ static void do_action(int id) {
     case B_PORT_DOWN: if (current_port > 1024) { current_port--; if (server_active) start_server(); } break;
     case B_PORT_UP: if (current_port < 65535) { current_port++; if (server_active) start_server(); } break;
     case B_SAVE: save_config(); break;
-    case B_KEY: show_key = !show_key; break;
     case B_SELFTEST: {
         int ok = oracle_selftest(test_msg, sizeof(test_msg));
         test_color = ok ? TVUI_GREEN : TVUI_RED;
@@ -1168,19 +1267,44 @@ static void poll_pads(void) {
     static u32 old_btn[PAD_PORTS];
     padInfo info;
     padData d;
+    if (menu_closed) {
+        /* Back from the PS button menu: forget what was held before it and drop what queued during it. */
+        menu_closed = 0;
+        memset(old_btn, 0, sizeof(old_btn));
+        for (int p = 0; p < PAD_PORTS; p++) ioPadClearBuf((u32)p);
+        dirty = 1;
+    }
     memset(&info, 0, sizeof(info));
-    if (ioPadGetInfo(&info) != 0) return;
+    s32 rc = ioPadGetInfo(&info);
+    {   /* diagnostic trace: the controller state whenever it changes */
+        static char last[48] = "";
+        char now_txt[48];
+        int max_t = (info.max < PAD_PORTS) ? (int)info.max : PAD_PORTS;
+        int n = snprintf(now_txt, sizeof(now_txt), "rc %d info %u st ", (int)rc, (unsigned)info.info);
+        for (int p = 0; p < max_t && n < (int)sizeof(now_txt) - 2; p++) now_txt[n++] = (char)('0' + (info.status[p] & 7));
+        now_txt[n] = 0;
+        if (strcmp(now_txt, last) != 0) { trace("controllers: %s", now_txt); snprintf(last, sizeof(last), "%s", now_txt); }
+    }
+    if (rc != 0) return;
     int max_p = (info.max < PAD_PORTS) ? (int)info.max : PAD_PORTS;
     for (int p = 0; p < max_p; p++) {
         if (!info.status[p]) { old_btn[p] = 0; continue; }
         memset(&d, 0, sizeof(d));
-        if (ioPadGetData(p, &d) != 0 || d.len <= 0) continue;
+        s32 drc = ioPadGetData(p, &d);
+        if (drc != 0) {
+            static int traced_fail = 0;
+            if (traced_fail < 10) { trace("controller %d: reading failed, rc %d", p + 1, (int)drc); traced_fail++; }
+            continue;
+        }
+        if (d.len <= 0) continue;
         u32 btn = (u32)d.BTN_LEFT | (u32)d.BTN_RIGHT << 1 | (u32)d.BTN_UP << 2 | (u32)d.BTN_DOWN << 3 |
                   (u32)d.BTN_CROSS << 4 | (u32)d.BTN_CIRCLE << 5 | (u32)d.BTN_START << 6 |
                   (u32)d.BTN_L1 << 7 | (u32)d.BTN_R1 << 8;
         u32 pressed = btn & ~old_btn[p];
         old_btn[p] = btn;
         if (!pressed) continue;
+        static int traced_presses = 0;
+        if (traced_presses < 40) { trace("controller %d: buttons 0x%03x pressed", p + 1, pressed); traced_presses++; }
         tvui_seen(&ui, TVUI_DEV_PAD);
         static const int map[] = {TVUI_KEY_LEFT, TVUI_KEY_RIGHT, TVUI_KEY_UP, TVUI_KEY_DOWN,
                                   TVUI_KEY_ENTER, TVUI_KEY_ESC, 'q', '-', '+'};
@@ -1237,14 +1361,19 @@ static size_t bt_handle(void *ctx, const uint8_t *req, size_t len, uint8_t *out,
     dirty = 1;
     switch (req[0]) {
     case BT_CMD_EXEC:
-        snprintf(last_status, sizeof(last_status), "Bluetooth exec");
-        return oracle_exec_compact(text, out, cap);
     case BT_CMD_SWEEP:
-        snprintf(last_status, sizeof(last_status), "Bluetooth sweep");
-        return oracle_sweep_compact(text, out, cap);
-    case BT_CMD_BATCH:
-        snprintf(last_status, sizeof(last_status), "Bluetooth batch");
-        return oracle_batch_compact(req + 1, len - 1, out, cap);
+    case BT_CMD_BATCH: {
+        oracle_last_call[0] = '\0';
+        size_t got = req[0] == BT_CMD_EXEC    ? oracle_exec_compact(text, out, cap)
+                     : req[0] == BT_CMD_SWEEP ? oracle_sweep_compact(text, out, cap)
+                                              : oracle_batch_compact(req + 1, len - 1, out, cap);
+        snprintf(last_status, sizeof(last_status), "Bluetooth %s",
+                 req[0] == BT_CMD_EXEC ? "exec" : req[0] == BT_CMD_SWEEP ? "sweep" : "batch");
+        call_via = "Bluetooth";
+        recent_push(oracle_last_call[0] ? oracle_last_call : last_status, got && out[0] == 0 ? 200 : 400);
+        call_via = "network";
+        return got;
+    }
     case BT_CMD_SOLVE: {
         if (tl >= MAX_EXPR || !valid_math_expr(text)) return bt_error(out, cap, BT_ERR_REQ, "invalid expression");
         normalize_expr(text);
@@ -1256,6 +1385,9 @@ static size_t bt_handle(void *ctx, const uint8_t *req, size_t len, uint8_t *out,
         out[0] = BT_OK;
         for (int i = 0; i < 8; i++) out[1 + i] = (uint8_t)(bits >> (56 - 8 * i));
         snprintf(last_status, sizeof(last_status), "Bluetooth solve -> %.10g", val);
+        call_via = "Bluetooth";
+        recent_push(last_status, 200);
+        call_via = "network";
         return 9;
     }
     default:
@@ -1343,73 +1475,163 @@ static void poll_mice(void) {
     }
 }
 
+/* Diagnostic trace, USRDIR/boot.log (read from the PC through webMAN): each startup step is written before
+ * it runs, and a watchdog thread notes where the main loop is if it stops moving. lv2 file calls with an
+ * fsync, because after a hard freeze the PS3 is switched off at the button and cached writes are lost. */
+#define BOOTLOG_PATH "/dev_hdd0/game/" APP_ID_STR "/USRDIR/boot.log"
+#define TRACE_LINES 400
+static volatile int trace_left = TRACE_LINES;
+static void trace(const char *fmt, ...) {
+    if (trace_left <= 0) return;
+    s32 flags = SYS_O_WRONLY | SYS_O_CREAT | (trace_left == TRACE_LINES ? SYS_O_TRUNC : SYS_O_APPEND);
+    trace_left--;
+    char line[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
+    line[n++] = '\n';
+    s32 fd = -1;
+    if (sysLv2FsOpen(BOOTLOG_PATH, flags, &fd, 0666, NULL, 0) != 0 || fd < 0) return;
+    u64 written = 0;
+    sysLv2FsWrite(fd, line, (u64)n, &written);
+    sysLv2FsFsync(fd);
+    sysLv2FsClose(fd);
+}
+static void boot_step(const char *what) { trace("%s", what); }
+
+static volatile int watchdog_run = 1;
+static void watchdog(void *arg) {
+    (void)arg;
+    u32 last = loop_turns;
+    int still = 0, beats = 0;
+    while (watchdog_run) {
+        usleep(500000);
+        u32 now = loop_turns;
+        if (now == last) {
+            if (++still == 4) trace("STUCK for 2 s in: %s (loop turn %u, %u redraws)", loop_stage, now, renders);
+            else if (still == 20) trace("still stuck after 10 s in: %s", loop_stage);
+        } else {
+            if (still >= 4) trace("moving again after %d.%d s", still / 2, (still % 2) * 5);
+            still = 0;
+        }
+        last = now;
+        if (++beats % 10 == 0 && beats <= 240)    /* every 5 s for the first 2 minutes */
+            trace("alive %d s: loop turn %u, %u redraws, %u repeats, now in: %s", beats / 2, now, renders, presents,
+                  loop_stage);
+    }
+    sysThreadExit(0);
+}
+
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
+    boot_step("start");
+    sys_ppu_thread_t watchdog_id;
+    int watchdog_on = sysThreadCreate(&watchdog_id, watchdog, NULL, 1500, 0x4000, THREAD_JOINABLE,
+                                      (char *)"oracle watchdog") == 0;
     sysUtilRegisterCallback(0, sysutil_cb, NULL);
+    boot_step("sysmodule net");
     sysModuleLoad(SYSMODULE_NET);
     sysModuleLoad(SYSMODULE_NETCTL);
 
+    boot_step("video");
     if (init_video() != 0) return 1;
+    boot_step("pads");
     ioPadInit(PAD_PORTS);
+    boot_step("keyboards");
     init_keyboards();
+    boot_step("mice");
     ioMouseInit(MICE);
+    boot_step("bt_drop");
     bt_drop(); /* Bluetooth link: waits for a keyboard to announce itself */
     /* USB link: optional; without the cable nothing changes. */
+    boot_step("link_init");
     link_init(&lk, link_write, link_req, sizeof(link_req) - 1, link_reply_buf, sizeof(link_reply_buf));
     link_init(&bk, bta_write, bt_req, sizeof(bt_req) - 1, bt_reply_buf, sizeof(bt_reply_buf));
+    boot_step("usb module + usbInit");
     int usb_up = sysModuleLoad(SYSMODULE_USB) == 0 && usbInit() == 0;
+    boot_step("pl2303 cable");
     link_on = usb_up && pl2303_start(LINK_BAUD) == 0;
+    boot_step("usb bluetooth");
     bt_on = usb_up && btusb_start() == 0; /* USB Bluetooth adapter: optional, like the cable */
+    boot_step("netInitialize");
     netInitialize();
+    boot_step("netCtlInit");
     netCtlInit();
+    boot_step("refresh_ip");
     refresh_ip();
+    boot_step("load_config");
     load_config();
 
+    boot_step("tvui");
     tvui_init(&ui, "PS3 instruction oracle");
     ui.help = "Move: D-pad/arrows   Press: Cross/Enter   Cancel: Circle/Esc";
     tvui_add_button(&ui, "Stop server", 's', 0);
     tvui_add_button(&ui, "Port -", '-', 0);
     tvui_add_button(&ui, "Port +", '+', 0);
     tvui_add_button(&ui, "Save port", 'p', 0);
-    tvui_add_button(&ui, "Show key", 'k', 0);
     tvui_add_button(&ui, "Self-test", 't', 0);
     tvui_add_button(&ui, "Speed test", 'm', 0);
     tvui_add_button(&ui, "Exit", 'q', 1);
+    boot_step("start_server");
     start_server();
 
+    boot_step("main loop");
     int ip_tick = 0;
-    uint32_t last_render = 0, last_input = 0;
+    uint32_t last_render = 0, last_input = 0, last_present = 0;
     while (app_running) {
+        loop_turns++;
+        loop_stage = "system callback";
         sysUtilCheckCallback();
         /* Serve every connection that is waiting (up to 16) before drawing or sleeping. */
         int served = 0;
         for (int k = 0; k < 16; k++) {
             net_served = 0;
+            loop_stage = "network";
             poll_network();
             if (!net_served) break;
             served++;
         }
 
+        loop_stage = "usb cable link";
         link_poll();
+        loop_stage = "bluetooth link";
         btlink_tick(&bt, oracle_now_ms());
         got_input = 0;
+        loop_stage = "pads";
         poll_pads();
+        loop_stage = "keyboards";
         poll_keyboards();
+        loop_stage = "mice";
         poll_mice();
         uint32_t now = oracle_now_ms();
         if (got_input) last_input = now;
 
+        loop_stage = "address refresh";
         if (++ip_tick >= 200) { ip_tick = 0; refresh_ip(); }
+        loop_stage = "panel";
         update_panel();
         /* Redraws wait for the TV's refresh (up to ~17 ms), so they are limited: 30 a second for
          * about a second after keyboard, mouse or pad input, otherwise 5 a second. */
         uint32_t gap = (uint32_t)(now - last_input) < 1000u ? 33u : 200u;
         /* No redraw while the Bluetooth link is mid-message: a redraw can stall the loop long
          * enough to miss a keyboard report or a light update. */
-        if (dirty && (uint32_t)(now - last_render) >= gap && !btlink_busy(&bt)) { render_ui(); last_render = now; }
+        if (dirty && (uint32_t)(now - last_render) >= gap && !btlink_busy(&bt)) {
+            render_ui();
+            last_render = last_present = now;
+        } else if ((uint32_t)(now - last_present) >= 33u && !btlink_busy(&bt)) {
+            loop_stage = "showing the picture again";
+            if (present_again()) last_present = now;
+        }
+        loop_stage = "sleep";
         if (!served) usleep(pl2303_ready() || bta_ready() || btlink_busy(&bt) ? 300 : dirty ? 1000 : 5000);
     }
 
+    trace("exit requested (loop turn %u)", loop_turns);
+    watchdog_run = 0;
+    if (watchdog_on) { u64 ret; sysThreadJoin(watchdog_id, &ret); }
     stop_server();
     if (gcm_ctx) rsxFinish(gcm_ctx, 1);
     netCtlTerm();
@@ -1725,6 +1947,10 @@ if __name__ == "__main__":
 
 # The 360 program's Makefile, written into x360/ at build time (like the PS3 Makefile).
 LINK_PORT_BASE = 8095  # USB link bridges listen on 127.0.0.1 from here (tools/usb_bridge.py)
+FIND_ANSWER_SECONDS = 6  # Find my consoles: how long an oracle may take to answer (it may be busy with another program)
+FIND_TRIES = 2  # ... and how often it is asked before it counts as not answering
+# Interfaces that are not the home network: containers, virtual machines, VPNs and other tunnels.
+NOT_HOME_IFACE = re.compile(r"(lo|docker|br-|virbr|veth|vnet|vmnet|vboxnet|cni|flannel|podman|lxc|lxd|tun|tap|wg|ppp|tailscale|zt|nordlynx|proton|ipsec|utun)", re.I)
 BT_LINK = "bluetooth"  # ps3_link value: use tools/bt_bridge.py, which serves on 127.0.0.1:BT_PORT
 BT_PORT = 8097
 BT_ADDR_RE = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")  # a *_link value: the console's Bluetooth adapter
@@ -2499,6 +2725,7 @@ class BuilderBackend:
             "use_360": "1",
             "ps3_link": "",     # USB link: the PC end of the cable, e.g. /dev/ttyUSB0 (blank: network)
             "x360_link": "",
+            "x360_is_e": "",    # "1": an Xbox 360 E (Winchester); Bad Update's stick keeps XeLL Launch's own xell.bin
         }
         if CONFIG_FILE.is_file():
             try:
@@ -2512,7 +2739,7 @@ class BuilderBackend:
         with self.lock:
             for k in ("port", "api_key", "ps3_ip", "ftp_user", "ftp_pass", "title", "appid",
                       "x360_ip", "x360_port", "x360_key", "x360_usb", "x360_devkit", "use_ps3", "use_360",
-                      "ps3_link", "x360_link"):
+                      "ps3_link", "x360_link", "x360_is_e"):
                 if k in data:
                     self.cfg[k] = str(data[k])
             self.cfg["appid"] = self.cfg["appid"].strip().upper()
@@ -3051,7 +3278,9 @@ class BuilderBackend:
                 return d
         return None
 
-    def validate_x360(self, data: dict) -> tuple[int, str, str]:
+    def validate_x360(self, data: dict, need_ip: bool = True) -> tuple[int, str, str]:
+        """need_ip=False for the build: the program gets its address from the router (DHCP) and only the port and
+        key are built in, so it can be built before the 360's address is known. [console-oracles 2026-12-08]"""
         self.save_cfg(data)
         with self.lock:
             c = dict(self.cfg)
@@ -3066,7 +3295,7 @@ class BuilderBackend:
         if problem:
             raise ValueError(problem)
         ip = c["x360_ip"].strip()
-        if not is_lan_ipv4(ip) and not c.get("x360_link", "").strip():
+        if need_ip and not is_lan_ipv4(ip) and not c.get("x360_link", "").strip():
             raise ValueError("360 IP must be a private LAN IPv4 address (e.g. 192.168.1.60), "
                              "or set a USB link cable under Advanced settings.")
         return port, key, ip
@@ -3195,7 +3424,7 @@ class BuilderBackend:
         self.run_bg(task)
 
     def action_x360_build(self, data: dict):
-        port, key, _ = self.validate_x360(data)
+        port, key, _ = self.validate_x360(data, need_ip=False)
 
         def task():
             devkit = self.x360_devkit()
@@ -3322,6 +3551,199 @@ class BuilderBackend:
                      "demo onto the top of the stick too (merge the folders), as the README's 360 guide shows.")
         self.log("Next: follow 'Xbox 360: first time only' in the README, from step D.6 (the demo) or step E.")
 
+    # ------------------------------------------------------------------ Bad Update stick (Linux and Windows)
+    # [console-oracles] 2026-12-08, owner: "make a linux builder too" (BadBuilder's releases are Windows programs).
+    # Does the README's "Bad Update, step 2" from the user's own downloads in x360/badupdate/, on any system. It never
+    # formats or erases anything: the stick is formatted on the 360 (step 2.1), and files are only added or replaced.
+
+    def _bu_sources(self) -> list[tuple[str, list[tuple[str, object]]]]:
+        """Every download in x360/badupdate/ as (name, [(path inside, reader)]): .zip, .tar(.gz) or an unzipped folder.
+        A reader is a function returning the file's bytes. Paths use '/', never absolute, never '..'."""
+        out = []
+        if not BADUPDATE_DIR.is_dir():
+            return out
+        for item in sorted(BADUPDATE_DIR.iterdir()):
+            files: list[tuple[str, object]] = []
+            low = item.name.lower()
+            try:
+                if item.is_dir():
+                    for f in sorted(item.rglob("*")):
+                        if f.is_file() and not f.is_symlink():
+                            files.append((f.relative_to(item).as_posix(), (lambda p=f: p.read_bytes())))
+                elif low.endswith(".zip"):
+                    zf = zipfile.ZipFile(item)
+                    for info in zf.infolist():
+                        if not info.is_dir():
+                            files.append((info.filename.replace("\\", "/"), (lambda z=zf, i=info: z.read(i))))
+                elif low.endswith((".tar", ".tar.gz", ".tgz")):
+                    tf = tarfile.open(item)
+                    for m in tf.getmembers():
+                        if m.isfile():
+                            files.append((m.name, (lambda t=tf, mm=m: t.extractfile(mm).read())))
+                else:
+                    continue
+            except (zipfile.BadZipFile, tarfile.TarError, OSError) as e:
+                raise ValueError(f"x360/badupdate/{item.name} can't be opened ({e}). Download it again.")
+            safe = [(p.lstrip("./"), r) for p, r in files
+                    if p and not p.startswith("/") and ".." not in Path(p).parts and ":" not in p]
+            out.append((item.name, safe))
+        return out
+
+    def _bu_put(self, usb: Path, rel: str, data: bytes) -> None:
+        root = usb.resolve()
+        dest = usb.joinpath(*[p for p in rel.split("/") if p]).resolve()
+        if root not in dest.parents:
+            raise ValueError(f"refused a path outside the stick: {rel}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+    def action_x360_badupdate_usb(self, data: dict):
+        """Make the Bad Update stick from the user's own downloads (README "Bad Update", step 2), on any system."""
+        self.save_cfg(data)
+        usb = self.x360_usb_root()
+        fs = usb_filesystem(usb)
+        if fs and fs not in ("vfat", "msdos", "fat", "fat32", "FAT32"):
+            raise ValueError(f"The stick is {fs}, not FAT32. Format it on the 360 first (README: Bad Update, step 2.1: "
+                             "Settings > System > Storage, pick the stick, Y, Format), then plug it into this PC again.")
+        sources = self._bu_sources()
+        if not sources:
+            raise ValueError("x360/badupdate/ is empty. Download the files its ABOUT.md lists into it first.")
+        is_e = str(self.cfg.get("x360_is_e", "")).strip() in ("1", "true", "yes")
+        self.run_bg(lambda: self._x360_badupdate_copy(usb, sources, is_e))  # big copies: off the window's thread
+
+    def _x360_badupdate_copy(self, usb: Path, sources: list, is_e: bool) -> None:
+        done = {"system_update": "", "badupdate": "", "xeunshackle": "", "demo": "", "xell_launch": "", "xell_2f": ""}
+        rbb = re.compile(r"rock\s*band\s*blitz", re.I)
+        used_for_badupdate: set[str] = set()
+
+        # 0. Microsoft's own USB system update (dashboard 17559, which Bad Update needs), if it was downloaded.
+        for name, files in sources:
+            picked = []
+            for p, r in files:
+                parts = p.split("/")
+                if "$SystemUpdate" in parts[:-1]:
+                    picked.append(("/".join(parts[parts.index("$SystemUpdate"):]), r))
+            if picked:
+                for rel, r in picked:
+                    self._bu_put(usb, rel, r())
+                done["system_update"] = f"{name} ({len(picked)} files)"
+                break
+        # 1. Bad Update: BadUpdatePayload/ and Content/ from its Rock Band Blitz folder.
+        for name, files in sources:
+            picked = []
+            for p, r in files:
+                parts = p.split("/")
+                for i, part in enumerate(parts[:-1]):
+                    if rbb.search(part) and parts[i + 1] in ("BadUpdatePayload", "Content") and i + 2 < len(parts):
+                        picked.append(("/".join(parts[i + 1:]), r))
+                        break
+            if not any(rel.startswith("BadUpdatePayload/") for rel, _ in picked):
+                picked = []  # a Rock Band Blitz folder without the exploit's payload (the demo itself, say)
+            if picked and not done["badupdate"]:
+                used_for_badupdate.add(name)
+                for rel, r in picked:
+                    self._bu_put(usb, rel, r())
+                done["badupdate"] = f"{name} ({len(picked)} files)"
+        # 2. XeUnshackle: everything in it but its readme, over Bad Update's files (it replaces default.xex).
+        for name, files in sources:
+            if "xeunshackle" not in name.lower() and not any("xeunshackle" in p.lower() for p, _ in files):
+                continue
+            tops = {p.split("/")[0] for p, _ in files}
+            strip = len(tops) == 1 and not any(p.count("/") == 0 for p, _ in files)  # one wrapper folder
+            n = 0
+            for p, r in files:
+                rel = p.split("/", 1)[1] if strip else p
+                if rel.split("/")[-1].lower().startswith("readme"):
+                    continue
+                self._bu_put(usb, rel, r())
+                n += 1
+            done["xeunshackle"] = f"{name} ({n} files)"
+            break
+        # 3. The Rock Band Blitz demo: its Content/0000000000000000/5841122D/... folder.
+        for name, files in sources:
+            picked = []
+            for p, r in files:
+                parts = p.split("/")
+                for i in range(len(parts) - 3):
+                    if parts[i] == "Content" and parts[i + 1] == RBB_TITLE_DIR[1] and parts[i + 2].upper() == RBB_TITLE_DIR[2]:
+                        picked.append(("/".join(parts[i:]), r))
+                        break
+            if name in used_for_badupdate:
+                continue  # Bad Update's own Content folder (the exploit save), already copied
+            if picked and not done["demo"]:
+                for rel, r in picked:
+                    self._bu_put(usb, rel, r())
+                done["demo"] = f"{name} ({len(picked)} files)"
+        # 4. XeLL Launch: the folder holding xell.bin and its .xex goes to Apps/XeLL Launch/.
+        for name, files in sources:
+            dirs: dict[str, list] = {}
+            for p, r in files:
+                d, _, f = p.rpartition("/")
+                dirs.setdefault(d, []).append((f, r))
+            for d, entries in dirs.items():
+                names = {f.lower() for f, _ in entries}
+                if "xell.bin" in names and any(f.endswith(".xex") for f in names):
+                    for f, r in entries:
+                        self._bu_put(usb, f"Apps/XeLL Launch/{f}", r())
+                    done["xell_launch"] = f"{name} ({len(entries)} files)"
+                    break
+            if done["xell_launch"]:
+                break
+        # 5. Not a 360 E: XeLL Launch's xell.bin becomes the older xell-2f.bin (the newer one starts only on a 360 E).
+        if done["xell_launch"] and not is_e:
+            for name, files in sources:
+                hit = next((r for p, r in files if p.split("/")[-1].lower() == "xell-2f.bin"), None)
+                if hit:
+                    self._bu_put(usb, "Apps/XeLL Launch/xell.bin", hit())
+                    done["xell_2f"] = name
+                    break
+        # 6. Start XeLL Launch by itself after Bad Update: Dashlaunch's default launch in XeUnshackle's launch.ini.
+        ini = usb / "launch.ini"
+        xex = next((f.name for f in (usb / "Apps" / "XeLL Launch").glob("*.xex")), None) \
+            if (usb / "Apps" / "XeLL Launch").is_dir() else None
+        default_set = False
+        if ini.is_file() and xex:
+            text = ini.read_text(encoding="utf-8", errors="replace")
+            line = f"Default = Usb:\\Apps\\XeLL Launch\\{xex}"
+            if re.search(r"(?im)^\s*Default\s*=.*$", text):
+                text = re.sub(r"(?im)^\s*Default\s*=.*$", lambda m: line, text, count=1)
+            elif re.search(r"(?im)^\[Paths\]\s*$", text):
+                text = re.sub(r"(?im)^\[Paths\]\s*$", lambda m: "[Paths]\n" + line, text, count=1)
+            else:
+                text = "[Paths]\n" + line + "\n\n" + text
+            ini.write_text(text, encoding="utf-8")
+            default_set = True
+
+        for what, label in (("badupdate", "Bad Update (its Rock Band Blitz folder)"), ("xeunshackle", "XeUnshackle"),
+                            ("demo", "the Rock Band Blitz demo"), ("xell_launch", "XeLL Launch")):
+            if done[what]:
+                self.log(f"[OK] {label}: from {done[what]}")
+            else:
+                self.log(f"[MISSING] {label}: not found in x360/badupdate/ (see its ABOUT.md).")
+        if done["system_update"]:
+            self.log(f"[OK] Microsoft's system update (dashboard 17559): from {done['system_update']}. A 360 on an older "
+                     "dashboard asks to update when the stick goes in: say Yes, and don't turn it off until it restarts.")
+        else:
+            self.log("[NOTE] No Microsoft system update in x360/badupdate/. Fine if the 360 already shows dashboard "
+                     "17559 (Settings > System > Console Settings > System Info); otherwise add it (ABOUT.md).")
+        if done["xell_launch"]:
+            if is_e:
+                self.log("[OK] 360 E: XeLL Launch keeps its own xell.bin.")
+            elif done["xell_2f"]:
+                self.log(f"[OK] Not a 360 E: xell.bin is now the older xell-2f.bin (from {done['xell_2f']}).")
+            else:
+                self.log("[WARN] Not a 360 E (setting), but the older XeLL (with xell-2f.bin) isn't in x360/badupdate/: "
+                         "XeLL may not start. Add it (ABOUT.md) and press this button again, or tick '360 E'.")
+        if default_set:
+            self.log("[OK] launch.ini: XeLL Launch is the default launch, so it starts after Bad Update by itself.")
+        elif done["xell_launch"]:
+            self.log("[NOTE] No launch.ini from XeUnshackle on the stick: after Bad Update, open Apps > XeLL Launch "
+                     "from a file manager (README, Bad Update step 4).")
+        if all(done[k] for k in ("badupdate", "xeunshackle", "demo", "xell_launch")):
+            self.log("Stick ready for Bad Update. Next: Copy to USB stick (xenon.elf), then README: Bad Update, step 3.")
+        else:
+            raise ValueError("The stick isn't complete yet: see [MISSING] above.")
+
     def action_x360_test(self, data: dict):
         port, key, ip = self.validate_x360(data)
         base = self.oracle_base("x360", ip, str(port))
@@ -3444,11 +3866,16 @@ class BuilderBackend:
 
     @staticmethod
     def local_subnets() -> list[ipaddress.IPv4Network]:
-        """This PC's own private networks, at most a /24 around each address (never the internet)."""
+        """This PC's own private networks, at most a /24 around each address (never the internet).
+
+        Container and virtual-machine bridges and VPN tunnels are left out: no console sits there, and a VPN's
+        private addresses can belong to someone else's network."""
         addrs: set[str] = set()
         try:
             out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
-            addrs.update(re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/\d+", out))
+            for iface, addr in re.findall(r"^\d+:\s+(\S+)\s+inet (\d+\.\d+\.\d+\.\d+)/\d+", out, re.M):
+                if not NOT_HOME_IFACE.match(iface):
+                    addrs.add(addr)
         except (OSError, subprocess.SubprocessError):
             pass
         if not addrs:  # no `ip` tool: ask the routing table which address a LAN packet would use (sends nothing)
@@ -3484,14 +3911,29 @@ class BuilderBackend:
         hits: list[tuple[str, str]] = []
         hits_lock = threading.Lock()
 
+        def fetch(req, limit: int) -> bytes:
+            """GET, patiently and twice: an oracle answers one request at a time, so it can be busy with another
+            program's request (a math feed, a sweep) for a few seconds. HTTP errors go to the caller at once."""
+            last: Exception = OSError("no answer")
+            for _ in range(FIND_TRIES):
+                try:
+                    with lan_urlopen(req, timeout=FIND_ANSWER_SECONDS) as r:
+                        return r.read(limit)
+                except urllib.error.HTTPError:
+                    raise
+                except (OSError, ValueError) as e:  # timed out, reset or refused: ask once more
+                    last = e
+            raise last
+
         def probe(ip: str):
             for port in ports:
                 try:
                     with socket.create_connection((ip, int(port)), timeout=0.5):
                         pass
-                    req = urllib.request.Request(f"http://{ip}:{port}/")
-                    with lan_urlopen(req, timeout=2) as r:
-                        page = r.read(65536)
+                except OSError:
+                    continue  # nothing listening there (the usual case): checked in half a second
+                try:
+                    page = fetch(urllib.request.Request(f"http://{ip}:{port}/"), 65536)
                 except (OSError, ValueError):
                     continue
                 if b"<title>Instruction oracle</title>" in page:
@@ -3516,32 +3958,42 @@ class BuilderBackend:
             t.start()
         for t in threads:
             t.join()
-        found: dict = {"ps3": None, "x360": None, "unknown": []}
+        # "busy": answered as an oracle but then not in time to say which console it is (not a key problem).
+        found: dict = {"ps3": None, "x360": None, "unknown": [], "busy": []}
         for ip, port in sorted(hits):
-            target = None
+            target, busy = None, False
             for key in (c.get("api_key", ""), c.get("x360_key", "")):
                 if not key:
                     continue
                 req = urllib.request.Request(f"http://{ip}:{port}/api/status", headers={"X-API-Key": key})
                 try:
-                    with lan_urlopen(req, timeout=2) as r:
-                        target = (json.loads(r.read(4096).decode("utf-8", "replace")).get("oracle") or {}).get("target")
+                    target = (json.loads(fetch(req, 4096).decode("utf-8", "replace")).get("oracle") or {}).get("target")
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
                         break  # locked out: don't try more keys
                 except (OSError, ValueError):
+                    busy = True
                     break
             which = "ps3" if target == "ps3" else "x360" if target == "x360" else None
+            name = {"ps3": "PS3", "x360": "Xbox 360"}.get(which or "", "")
             if which and not found[which]:
                 found[which] = (ip, port)
-                self.log(f"[OK] Found the {'PS3' if which == 'ps3' else 'Xbox 360'} oracle at {ip}:{port}")
+                self.log(f"[OK] Found the {name} oracle at {ip}:{port}")
+            elif which:
+                self.log(f"[NOTE] Another {name} oracle answers at {ip}:{port}; Settings keep the first one found.")
+            elif busy:
+                found["busy"].append((ip, port))
             else:
                 found["unknown"].append((ip, port))
         if found["unknown"]:
             where = ", ".join(f"{ip}:{port}" for ip, port in found["unknown"][:4])
             self.log(f"[WARN] Oracle(s) at {where} didn't accept the keys in Settings (the key is built into "
-                     "the console program: rebuild, or copy the key from its TV screen).")
+                     "the console program and never shown: build it and install it again).")
+        if found["busy"]:
+            where = ", ".join(f"{ip}:{port}" for ip, port in found["busy"][:4])
+            self.log(f"[WARN] Oracle(s) at {where} answered but were too busy to say which console they are "
+                     "(another program is using them). Press Find again in a moment.")
         update = {}
         for which, ip_key, port_key in (("ps3", "ps3_ip", "port"), ("x360", "x360_ip", "x360_port")):
             if found[which]:

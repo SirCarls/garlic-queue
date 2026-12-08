@@ -127,6 +127,7 @@ class Wizard:
             "x360_ip", "x360_port", "x360_key", "x360_usb", "x360_devkit", "ps3_link", "x360_link")}
         self.use_ps3 = tk.BooleanVar(value=c.get("use_ps3", "1") != "0")
         self.use_360 = tk.BooleanVar(value=c.get("use_360", "1") != "0")
+        self.x360_is_e = tk.BooleanVar(value=c.get("x360_is_e", "") == "1")
         self.status = tk.StringVar(value="")
 
         root.title("PS3 + Xbox 360 Instruction Oracle")
@@ -201,6 +202,7 @@ class Wizard:
         d["ftp_user"] = d["ftp_user"] or "anonymous"
         d["use_ps3"] = "1" if self.use_ps3.get() else "0"
         d["use_360"] = "1" if self.use_360.get() else "0"
+        d["x360_is_e"] = "1" if self.x360_is_e.get() else ""
         return d
 
     def save(self):
@@ -425,6 +427,10 @@ class Wizard:
                 messagebox.showwarning("Wrong key", "A console answered but didn't accept the key in Settings.\n\n"
                                        "The key is built into the console program: copy it from the program's "
                                        "TV screen, or rebuild and reinstall.", parent=self.root)
+            elif found.get("busy"):
+                messagebox.showinfo("Console busy", "A console answered but was too busy to say which one it is "
+                                    "(another program is using it).\n\nPress Find my consoles again in a moment.",
+                                    parent=self.root)
             else:
                 messagebox.showinfo("Nothing found", "No console answered on this network.\n\n"
                                     "• Start the oracle app on the console (its TV screen shows its address).\n"
@@ -448,8 +454,8 @@ class Wizard:
                 "offline": (f"The {name} didn't answer.\n\nIs the oracle app running on it? Over the network, "
                             "check the address on its TV screen. Over a cable, check the cable is plugged in. "
                             "Over Bluetooth, start the Bluetooth link on this PC first.", "warn"),
-                "wrong-key": (f"The {name} refused the key. Copy the key from its TV screen, or rebuild and "
-                              "reinstall the program after changing the key.", "warn"),
+                "wrong-key": (f"The {name} refused the key. Build the program and install it again, so it "
+                              "gets the key that's in Settings.", "warn"),
                 "locked": (f"The {name} locked this PC out after wrong keys. Wait a few minutes, fix the key, "
                            "then try again.", "warn"),
                 "rebuild": (f"The {name} runs an older program. Build and Install again.", "warn"),
@@ -639,6 +645,11 @@ class Wizard:
                        "3. XeLL starts the oracle; the TV shows its address and board model.", fg=MUTED).pack(anchor="w")
             self.busy_button(box, "Put Peer Pressure on the stick (first time only)",
                              self.act(self.b.action_x360_softmod_usb)).pack(anchor="w", pady=(8, 0))
+            tk.Checkbutton(box, text="This 360 is a 360 E (for the Bad Update stick)", variable=self.x360_is_e,
+                           bg=PANEL, fg=FG, selectcolor=PANEL, activebackground=PANEL, activeforeground=FG
+                           ).pack(anchor="w", pady=(8, 0))
+            self.busy_button(box, "Or: make the Bad Update stick (from x360/badupdate/)",
+                             self.act(self.b.action_x360_badupdate_usb)).pack(anchor="w", pady=(4, 0))
             self.busy_button(box, "Copy to USB stick", self.act(self.b.action_x360_deploy), GREEN
                              ).pack(anchor="w", pady=(8, 0))
 

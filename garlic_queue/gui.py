@@ -5,6 +5,9 @@
 - Ask: type a question, get the answer in the window (or put it in the queue to be answered later).
 - Jobs: what the server is doing and this app's queue: run or stop the queue, read each job's result, cancel or
   try a job again. Refreshes by itself.
+- Models: each model server's current question and its last answers, from every program that shares them.
+- Schedules: hands-off jobs that write a status file (docs/JOB-STATUS.md): state, progress, failures, Stop/Start.
+- Consoles: the PS3 and Xbox 360 instruction oracles. Guide: the plain-language guide.
 - Your own tabs: every Python file in the panels folder (see `panels_path`) becomes one more tab, for watching
   other work that uses the same model. A panel file defines `TITLE` and `build(parent, colors)`. Panel files are
   your own code and run with your rights: only put files there that you wrote or trust.
@@ -26,9 +29,12 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import config, logs
+from . import backends, config, console_ask, console_use, consoles, logs, modules
 from . import queue as job_queue
+from .askloop import ask_with_helpers
 from .client import Client, LLMError, ReplyCutOff
+from .pool import make_client
+from .wiki import WikiHelper, ZimWiki, wiki_ready
 
 # name: (address, what to tell the user about it)
 PRESETS = {
@@ -140,7 +146,9 @@ def key_status(settings, environ=None):
     environ = os.environ if environ is None else environ
     if environ.get(settings.api_key_env):
         return f"{settings.api_key_env} is set (its value is never shown)"
-    return f"{settings.api_key_env} is not set; that's fine unless your server needs a key"
+    if settings.api_key_file and Path(settings._resolve(settings.api_key_file)).is_file():
+        return "a key is saved for it (Save key; its value is never shown)"
+    return f"{settings.api_key_env} is not set and no key is saved; that's fine unless your server needs a key"
 
 
 def env_overrides(environ=None):
@@ -149,13 +157,38 @@ def env_overrides(environ=None):
     return [name for name in config.ENV_OVERRIDES if environ.get(name)]
 
 
+class ModelList(list):
+    """Model names, the running ones first. marks_loaded: the server says which model is running (Garlic LLM lists
+    both of its models with "loaded": true/false). Naming the other one makes such a server unload and load, so
+    with marks_loaded the model setting is best left empty: the server then answers with the model it's running."""
+    marks_loaded = False
+    running = None
+
+
 def model_ids(settings, opener=None, timeout=15):
-    """The model names the server lists, or raises LLMError / a network error."""
+    """The model names the server lists (a ModelList), or raises LLMError / a network error."""
     data = Client(settings, opener=opener)._get_json(settings.models_url, timeout=timeout)
     listed = data.get("data") if isinstance(data, dict) else None
-    ids = [m.get("id") for m in (listed if isinstance(listed, list) else [])
-           if isinstance(m, dict) and isinstance(m.get("id"), str)]
-    return sorted(set(ids))
+    loaded = {}
+    for m in (listed if isinstance(listed, list) else []):
+        if isinstance(m, dict) and isinstance(m.get("id"), str):
+            mark = m.get("loaded")
+            loaded[m["id"]] = mark if isinstance(mark, bool) else loaded.get(m["id"])
+    order = {True: 0, None: 1, False: 2}
+    ids = ModelList(sorted(loaded, key=lambda name: (order[loaded[name]], name)))
+    ids.marks_loaded = any(mark is not None for mark in loaded.values())
+    ids.running = next((name for name in ids if loaded[name] is True), None)
+    return ids
+
+
+def pick_model(wanted, models):
+    """The model setting to save: the one asked for if the server has it; else empty when the server says which
+    model it runs (see ModelList); else the first one listed; empty when the server lists none."""
+    if wanted and (not models or wanted in models):
+        return wanted
+    if not models or getattr(models, "marks_loaded", False):
+        return ""
+    return models[0]
 
 
 def next_steps(platform=None):
@@ -227,14 +260,14 @@ def connect(base, address="", opener=None):
         except Exception as e:  # noqa: BLE001
             code = getattr(e, "code", None)
             if code in (401, 403):
-                return None, ("The server wants a key (a password for programs). Open Advanced settings and see "
-                              "\"Key variable name\", or ask whoever runs the server.")
+                return None, ("The server wants a key (a password for programs). Open Advanced settings, type it "
+                              "in the Key box and press Save key (it's never shown), then press Connect again.")
             if code is None:
                 return None, (f"Nothing answered at {address}.\nCheck that the model program is running and the "
                               "address is right (on a PS4: press L3 in the chat screen; the address is shown at the "
                               "top, and the port is usually 8080).")
             models = None                 # some servers have no model list; the test question decides
-    model = base.model if base.model and (not models or base.model in models) else (models[0] if models else "")
+    model = pick_model(base.model, models)
     try:
         settings = config.validate(replace(base, base_url=address, model=model))
     except ValueError as e:
@@ -242,7 +275,8 @@ def connect(base, address="", opener=None):
     answer = test_connection(settings, opener=opener)
     if not answer.startswith("It works"):
         return None, f"I found {name}, but it didn't answer a test question.\n{answer}"
-    return settings, f"Connected to {name}{f' (model {model})' if model else ''}. You can ask questions now!"
+    shown = model or getattr(models, "running", None)
+    return settings, f"Connected to {name}{f' (model {shown})' if shown else ''}. You can ask questions now!"
 
 
 def address_of(settings):
@@ -255,20 +289,30 @@ def connection_check(settings, saved=True, opener=None):
     question is sent), so it can run every few seconds without bothering a slow server."""
     if not saved:
         return "bad", "Not connected yet. Go to the Connect tab and pick where your model runs."
+    if settings.backend_kind:
+        # A program or an MCP tool (README 9d) is started for each question: nothing to ask over the network.
+        return "ok", f"Questions go to {backends.label(settings.backend)} (started for each question)"
     where = address_of(settings)
     try:
         ids = model_ids(settings, opener=opener, timeout=5)
     except Exception as e:  # noqa: BLE001
         code = getattr(e, "code", None)
         if code in (401, 403):
-            return "bad", f"Not connected: the model at {where} wants a key (see the Connect tab, advanced settings)."
+            if not settings.api_key:
+                # The usual cause: the key is set for terminals that read ~/.profile, but this window was opened
+                # from somewhere that didn't (the app menu, or a terminal started before the key was added).
+                return "bad", (f"Not connected: {where} wants a key, and {settings.api_key_env} isn't set where this "
+                               "window was opened. Open it from a terminal where the key is set, or log out and in "
+                               "again after adding it to your profile.")
+            return "bad", (f"Not connected: {where} refused the key in {settings.api_key_env}. It is set, but the "
+                           "server doesn't accept it: check it's the right key.")
         if code is not None:
             return "warn", f"{where} answers, but not like a model server (HTTP {code}). Press Connect to test it."
         return "bad", (f"Not connected: nothing answers at {where}. Is the model program (or the PS4's Garlic LLM "
                        "app) running?")
     if settings.model and ids and settings.model not in ids:
         return "warn", f"Connected to {where}, but the model {settings.model} isn't there. Press Connect again."
-    model = settings.model or (ids[0] if ids else "its default model")
+    model = settings.model or (ids[0] if ids and (ids.running or not ids.marks_loaded) else "its running model")
     return "ok", f"Connected to {model} at {where}"
 
 
@@ -300,8 +344,8 @@ def models_problem(error):
     """A plain sentence for a failed model listing (never the address or the key)."""
     code = getattr(error, "code", None)
     if code in (401, 403):
-        return ("the server refused: it needs a key, or the key is wrong. Put the key in the environment variable "
-                "named above, then start this window again from that terminal")
+        return ("the server refused: it needs a key, or the key is wrong. Type the key in the Key box below and "
+                "press Save key (it's never shown), then try again")
     if code == 404:
         return "the server has no model list at that address. Check the address, or type the model name yourself"
     if code is not None:
@@ -346,6 +390,9 @@ def load_panels(folder=None):
 def server_status(settings, opener=None):
     """One line on what the server is doing. Garlic LLM and llama.cpp answer /health; LM Studio and Ollama don't
     have it, which is normal."""
+    if settings.backend_kind:
+        # A program or an MCP tool (README 9d): nothing to ask over the network; it's started for each question.
+        return "Model: " + backends.label(settings.backend) + " (started for each question)"
     try:
         data = Client(settings, opener=opener)._get_json(settings.server_root.rstrip("/") + "/health", timeout=4)
     except Exception as e:  # noqa: BLE001
@@ -430,6 +477,162 @@ def text_box(parent, colors, height=8, read_only=False):
     return box, text
 
 
+# --------------------------------------------------------------------------- layout that survives any window size
+_SCROLL_AREAS = set()      # the canvases of scroll_area(), for the mouse wheel
+
+
+def _wheel(event):
+    """Mouse wheel over a scroll area scrolls it. Text boxes and lists scroll themselves, so the wheel over one is
+    left to it. Uses the widget under the pointer: on Windows the wheel event goes to the focused widget."""
+    try:
+        widget = event.widget.winfo_containing(event.x_root, event.y_root)
+    except Exception:  # noqa: BLE001 - a combobox's popup list or a closing window: nothing to scroll
+        return
+    if widget is None or widget.winfo_class() in ("Text", "Treeview", "Listbox", "TCombobox"):
+        return
+    step = -1 if getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0 else 1
+    while widget is not None:            # the innermost area that can still move that way (pages sit in tabs)
+        if widget in _SCROLL_AREAS:
+            top, bottom = widget.yview()
+            if (step < 0 and top > 0.0) or (step > 0 and bottom < 1.0):
+                widget.yview_scroll(step, "units")
+                return
+        widget = widget.master
+
+
+def scroll_area(parent, colors, padding=0, height=None):
+    """A frame that scrolls up and down when the window is too short for what it holds, and otherwise fills the
+    window (so text boxes in it still grow). `height` is the height it asks for in pixels (default: Tk's, about
+    260). Returns (outer, inner): place `outer`, build into `inner`."""
+    import tkinter as tk
+    from tkinter import ttk
+    outer = ttk.Frame(parent)
+    outer.rowconfigure(0, weight=1)
+    outer.columnconfigure(0, weight=1)
+    canvas = tk.Canvas(outer, background=colors["bg"], highlightthickness=0, borderwidth=0, yscrollincrement=24)
+    if height:
+        canvas.configure(height=height)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    bar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=bar.set)
+    inner = ttk.Frame(canvas, padding=padding)
+    item = canvas.create_window(0, 0, window=inner, anchor="nw")
+    pending = {"fit": False}
+
+    def fit():
+        pending["fit"] = False
+        try:
+            width, height = canvas.winfo_width(), canvas.winfo_height()
+            need = inner.winfo_reqheight()
+        except tk.TclError:          # closing
+            return
+        if width <= 1:
+            return
+        canvas.itemconfigure(item, width=width, height=max(height, need))
+        canvas.configure(scrollregion=(0, 0, width, max(height, need)))
+        if need > height + 2:
+            bar.grid(row=0, column=1, sticky="ns")
+        else:
+            bar.grid_remove()
+            canvas.yview_moveto(0)
+
+    def later(_event=None):
+        # Coalesce: one fit after Tk has settled the sizes, not one per event.
+        if not pending["fit"]:
+            pending["fit"] = True
+            canvas.after_idle(fit)
+    canvas.bind("<Configure>", later, add="+")
+    inner.bind("<Configure>", later, add="+")
+    _SCROLL_AREAS.add(canvas)
+    canvas.bind("<Destroy>", lambda _e: _SCROLL_AREAS.discard(canvas), add="+")
+    root = parent.winfo_toplevel()
+    if not getattr(root, "_garlic_wheel", False):
+        root._garlic_wheel = True
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind_all(sequence, _wheel, add="+")
+    return outer, inner
+
+
+def follow_width(label, margin=6, minimum=140):
+    """Makes a label's text wrap at the label's own width, so it reflows as the window gets wider or narrower
+    instead of being cut off. The label must fill its space across (pack fill="x" or grid sticky "ew")."""
+    try:
+        padding = 2 * int(float(str(label.cget("padx"))))       # tk.Label has padx; ttk.Label doesn't
+    except Exception:  # noqa: BLE001
+        padding = 0
+
+    def fit(event):
+        width = max(minimum, event.width - margin - padding)
+        try:
+            current = int(float(str(label.cget("wraplength")) or 0))
+        except (TypeError, ValueError):
+            current = 0
+        if abs(current - width) > 3:          # small steps only would make Tk lay out again and again
+            label.configure(wraplength=width)
+    label.bind("<Configure>", fit, add="+")
+    label._follows_width = True
+
+
+def wrap_labels(widget):
+    """Every label below `widget` that wraps (has a wraplength) is made to fill across and follow_width(). Run it
+    once after a tab is built; it covers labels written with a fixed wraplength."""
+    for child in widget.winfo_children():
+        wrap_labels(child)
+        if child.winfo_class() not in ("TLabel", "Label") or getattr(child, "_follows_width", False):
+            continue
+        try:
+            wraps = int(float(str(child.cget("wraplength")) or 0)) > 0
+        except (TypeError, ValueError):
+            wraps = False
+        if not wraps:
+            continue
+        manager = child.winfo_manager()
+        if manager == "pack":
+            info = child.pack_info()
+            if info.get("side") in ("top", "bottom"):
+                child.pack_configure(fill="x")
+        elif manager == "grid":
+            sticky = str(child.grid_info().get("sticky", ""))
+            child.grid_configure(sticky="".join(sorted(set(sticky + "ew"))))
+        child.configure(anchor="w")
+        follow_width(child)
+
+
+def fit_to_screen(root, width=1000, height=780):
+    """A first size that fits the screen (small laptop screens too), and a floor the layout still works at."""
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    w, h = max(480, min(width, screen_w - 60)), max(360, min(height, screen_h - 100))
+    root.geometry(f"{w}x{h}")
+    root.minsize(min(560, w), min(420, h))
+
+
+LIGHT_COLORS = {"ok": "#2ea043", "warn": "#d29922", "bad": "#e5534b"}
+
+
+def status_light(parent, colors, name, background=None, on_click=None):
+    """A colored dot and a few words for one console ("PS3: online"). Returns the frame; call its .show(state,
+    words) to change it (state from consoles.LIGHT: online, offline, ...)."""
+    import tkinter as tk
+    from . import consoles
+    bg = background or colors["bg"]
+    box = tk.Frame(parent, background=bg)
+    dot = tk.Label(box, text="●", background=bg, foreground=colors["muted"], font=("TkDefaultFont", 13))
+    dot.pack(side="left")
+    words = tk.Label(box, text=f"{name}: checking", background=bg, foreground=colors["fg"])
+    words.pack(side="left", padx=(2, 0))
+
+    def show(state, text=None):
+        level, short = consoles.light(state)
+        dot.configure(foreground=LIGHT_COLORS.get(level, colors["muted"]))
+        words.configure(text=f"{name}: {text or short}")
+    box.show = show
+    if on_click:
+        for w in (box, dot, words):
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda _e: on_click())
+    return box
+
+
 def set_text(widget, value):
     """Replaces a (possibly read-only) text box's contents."""
     old = str(widget.cget("state"))
@@ -476,32 +679,79 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
     is put in the queue (the window then shows the Jobs tab)."""
     import tkinter as tk
     from tkinter import ttk
-    frame = ttk.Frame(parent, padding=14)
+    outer, frame = scroll_area(parent, colors, padding=14)
     frame.columnconfigure(0, weight=1)
     ttk.Label(frame, text="Ask your model anything", style="Title.TLabel").grid(row=0, column=0, sticky="w")
     ttk.Label(frame, text="1. Type your question in the box.   2. Press Ask.   3. The answer appears below.",
               wraplength=640, justify="left").grid(row=1, column=0, sticky="w", pady=(4, 6))
-    question_box, question = text_box(frame, colors, height=7)
+    question_box, question = text_box(frame, colors, height=5)
     question_box.grid(row=2, column=0, sticky="nsew")
     controls = ttk.Frame(frame)
     controls.grid(row=3, column=0, sticky="ew", pady=8)
-    ask_button = ttk.Button(controls, text="Ask", style="Big.TButton")
+    buttons = ttk.Frame(controls)
+    buttons.pack(fill="x")
+    ask_button = ttk.Button(buttons, text="Ask", style="Big.TButton")
     ask_button.pack(side="left")
     think = tk.BooleanVar(master=frame, value=False)
-    ttk.Checkbutton(controls, text="Think harder (slower, for tricky questions)", variable=think).pack(
-        side="left", padx=(14, 0))
-    queue_button = ttk.Button(controls, text="Answer it later (queue)")
+    ttk.Checkbutton(buttons, text="Think harder (slower)", variable=think).pack(side="left", padx=(14, 0))
+    queue_button = ttk.Button(buttons, text="Answer it later")
     queue_button.pack(side="right")
+    # Helper options, each on its own line (the row above stays narrow) and shown only once it is set up: the
+    # offline encyclopedia (wiki_zim, `garlic-queue wiki use`) and the instruction oracle (Consoles tab), which
+    # lets the model run single PowerPC instructions on a console and get the hardware's exact result back.
+    # One row (owner 2026-12-08: "make sure the ui is more straightforward"): "It may use:" and a short box for
+    # each helper that is set up.
+    helper_line = ttk.Frame(controls)
+    helper_caption = ttk.Label(helper_line, text="It may use:", style="Muted.TLabel")
+    use_wiki = tk.BooleanVar(master=frame, value=True)
+    wiki_check = ttk.Checkbutton(helper_line, text="my encyclopedia", variable=use_wiki)
+    use_consoles = tk.BooleanVar(master=frame, value=True)
+    consoles_check = ttk.Checkbutton(helper_line, text="my consoles (runs instructions)", variable=use_consoles)
+    # Your modules (docs/ADDING-MODULES.md): the calculator and logic checker come with garlic-queue.
+    use_modules = tk.BooleanVar(master=frame, value=True)
+    modules_check = ttk.Checkbutton(helper_line, text="my modules (calculator, logic...)", variable=use_modules)
+    helper_checks = (wiki_check, consoles_check, modules_check)
+
+    def refresh_helpers():
+        try:
+            s = settings_now()
+            ready = {wiki_check: wiki_ready(s), consoles_check: bool(console_ask.usable(s)),
+                     modules_check: bool(modules.helpers(s))}
+        except Exception:  # noqa: BLE001 - a settings problem shows elsewhere; just hide the options
+            ready = dict.fromkeys(helper_checks, False)
+        for check in helper_checks:
+            check.pack_forget()                  # packed again in a fixed order: wiki, consoles, then modules
+        helper_caption.pack_forget()
+        helper_line.pack_forget()
+        if any(ready.values()):
+            helper_line.pack(anchor="w", pady=(8, 0))
+            helper_caption.pack(side="left", padx=(0, 6))
+        for check in helper_checks:
+            if ready[check]:
+                check.pack(side="left", padx=(0, 12))
+        frame.after(10_000, refresh_helpers)     # reads a few small files: no network
+    refresh_helpers()
+
+    def wiki_wanted():
+        return bool(wiki_check.winfo_manager()) and use_wiki.get()
+
+    def consoles_wanted():
+        return bool(consoles_check.winfo_manager()) and use_consoles.get()
+
+    def modules_wanted():
+        return bool(modules_check.winfo_manager()) and use_modules.get()
     status = tk.StringVar(master=frame, value="")
     ttk.Label(frame, textvariable=status, style="Muted.TLabel").grid(row=4, column=0, sticky="w")
-    answer_box, answer = text_box(frame, colors, height=12, read_only=True)
+    answer_box, answer = text_box(frame, colors, height=9, read_only=True)
     answer_box.grid(row=5, column=0, sticky="nsew", pady=(4, 0))
     bottom = ttk.Frame(frame)
     bottom.grid(row=6, column=0, sticky="ew", pady=(8, 0))
+    # The answer gets most of any extra height; when the window is short, the tab scrolls instead of squashing
+    # the boxes (the scroll area keeps them at their asked-for height).
     frame.rowconfigure(2, weight=1)
     frame.rowconfigure(5, weight=3)
     results = queue.Queue()
-    state = {"started": None}
+    state = {"started": None, "doing": ""}
 
     def copy_answer():
         text = answer.get("1.0", "end").strip()
@@ -523,7 +773,8 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
         if state["started"] is not None:
             waited = int(time.monotonic() - state["started"])
             slow = "  (slow models, like a PS4, can take a few minutes: that's normal)" if waited >= 20 else ""
-            status.set(f"Thinking... {waited} seconds{slow}")
+            doing = state["doing"]               # set by the worker thread: a plain string, not a Tk variable
+            status.set(f"{doing or 'Thinking'}... {waited} seconds{slow}")
             frame.after(1000, tick)
 
     def ask(_event=None):
@@ -532,15 +783,56 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
             return "break"
         s = settings_now()
         effort = think_setting(think.get())
+        with_wiki, with_consoles, with_modules = wiki_wanted(), consoles_wanted(), modules_wanted()
         ask_button.state(["disabled"])
-        state["started"] = time.monotonic()
+        state["started"], state["doing"] = time.monotonic(), ""
         set_text(answer, "")
         tick()
-        logs.get("window").info("Ask tab: question sent")
+        logs.get("window").info("Ask tab: question sent" + (" (the model may use the wiki)" if with_wiki else "")
+                                + (" (the model may use the consoles)" if with_consoles else ""))
 
         def work():
             try:
-                results.put(Client(s).chat([{"role": "user", "content": text}], reasoning_effort=effort))
+                client = make_client(s)
+                helpers = []
+                if with_wiki:
+                    helpers.append(WikiHelper(ZimWiki(s.wiki_path, s.wiki_max_chars), s.wiki_rounds))
+                if with_consoles:
+                    helpers.append(console_ask.ConsoleHelper(s))
+                if with_modules:
+                    helpers += modules.helpers(s)
+                def who():
+                    member = getattr(client, "last_server", None)
+                    return member.label if member is not None else ""
+                if not helpers:
+                    answer_text, seconds = client.chat([{"role": "user", "content": text}], reasoning_effort=effort)
+                    results.put((answer_text, seconds, who()))
+                    return
+
+                def chat(messages, max_tokens):
+                    state["doing"] = "Thinking"
+                    return client.chat(messages, max_tokens=max_tokens, reasoning_effort=effort)
+
+                def using(word, label):
+                    state["doing"] = (f"Looking up {label[:40]}" if word == "WIKI_LOOKUP"
+                                      else f"Running {label.split()[0]} on your console" if word == "ORACLE_EXEC"
+                                      else f"Using {word.lower()}: {label[:40]}")
+                # The budget keeps every lookup and console result inside the model's context window.
+                answer_text, seconds, uses = ask_with_helpers(
+                    chat, text, helpers, budget_chars=int(client.prompt_budget(None) * s.chars_per_token),
+                    on_use=using)
+                notes = []
+                looked, runs = uses.get("WIKI_LOOKUP", 0), uses.get("ORACLE_EXEC", 0)
+                if looked:
+                    notes.append(f"looked up {looked} article{'s' if looked > 1 else ''}")
+                if runs:
+                    notes.append(f"ran {runs} instruction{'s' if runs > 1 else ''} on your console")
+                used = sum(n for w, n in uses.items() if w not in ("WIKI_LOOKUP", "ORACLE_EXEC"))
+                if used:
+                    notes.append(f"used your modules {used} time{'s' if used > 1 else ''}")
+                if notes and answer_text:
+                    answer_text += f"\n\n(It {' and '.join(notes)} while answering.)"
+                results.put((answer_text, seconds, who()))
             except Exception as e:  # noqa: BLE001 - the tab must always get an answer back
                 results.put(e)
         threading.Thread(target=work, daemon=True).start()
@@ -559,11 +851,12 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
             reason = str(result) if isinstance(result, LLMError) else f"{type(result).__name__}: {result}"
             status.set("No answer this time. What went wrong is below.")
             set_text(answer, f"No answer: {logs.mask(reason)}\n\nWhat to try: go to the Connect tab and press Connect "
-                             "again. Or press Answer it later (queue): it keeps trying by itself.")
+                             "again. Or press Answer it later: it keeps trying by itself.")
         else:
-            text, seconds = result
+            text, seconds, by = result
             set_text(answer, text)
-            status.set(f"Answered in {seconds:.0f} seconds. AI can be wrong: double-check anything important.")
+            by = f" by {by}" if by else ""
+            status.set(f"Answered{by} in {seconds:.0f} seconds. AI can be wrong: double-check anything important.")
 
     def put_in_queue():
         text = text_of_question()
@@ -573,6 +866,12 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
         effort = think_setting(think.get())
         if effort:
             spec["reasoning_effort"] = effort
+        if wiki_wanted():
+            spec["wiki"] = True
+        if consoles_wanted():
+            spec["consoles"] = True
+        if modules_wanted():
+            spec["modules"] = True
         try:
             job = job_queue.JobStore(settings_now().data_path).add("qa", spec)
         except (ValueError, OSError) as e:
@@ -585,7 +884,7 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
     ask_button.configure(command=ask)
     queue_button.configure(command=put_in_queue)
     question.bind("<Control-Return>", ask)
-    return frame
+    return outer
 
 
 class WindowRunner:
@@ -607,7 +906,7 @@ class WindowRunner:
         age = job_queue.lock_age(store)
         if age is not None and age < job_queue.stale_after(s):
             return "The list is already being answered somewhere else (a terminal or an agent): nothing to do."
-        self.runner = job_queue.Runner(s, Client(s), store=store, log=self.log)
+        self.runner = job_queue.Runner(s, make_client(s), store=store, log=self.log)
 
         def work():
             try:
@@ -646,12 +945,12 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
     `runner_holder` (a list) receives the tab's WindowRunner so the window can stop it on close."""
     import tkinter as tk
     from tkinter import ttk
-    frame = ttk.Frame(parent, padding=14)
+    outer, frame = scroll_area(parent, colors, padding=14)
     server_var, runner_var, counts_var, stamp_var = (tk.StringVar(master=frame) for _ in range(4))
     ttk.Label(frame, text="Questions and jobs for later", style="Title.TLabel").pack(anchor="w")
     ttk.Label(frame, text="Press Start answering and they are answered one by one. Click one to read its answer.",
               wraplength=640, justify="left").pack(anchor="w", pady=(4, 4))
-    ttk.Label(frame, textvariable=server_var).pack(anchor="w", pady=(4, 0))
+    # (How each server is shows in the bar above every tab; server_var stays for jobs_snapshot's callers.)
     ttk.Label(frame, textvariable=runner_var).pack(anchor="w")
     ttk.Label(frame, textvariable=counts_var, style="Muted.TLabel").pack(anchor="w", pady=(2, 6))
     top = ttk.Frame(frame)
@@ -759,8 +1058,13 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
         open_file(path)
 
     ttk.Button(bottom, text="Open report", command=open_report).pack(side="right")
-    ttk.Button(bottom, text="Make a debug report", command=debug_report).pack(side="right", padx=(0, 6))
-    ttk.Button(bottom, text="Open the logs folder", command=open_logs).pack(side="right", padx=(0, 6))
+    # Less used: behind one "More" button (owner 2026-12-08: fewer controls up front).
+    more = ttk.Menubutton(bottom, text="More \u25be")
+    more_menu = tk.Menu(more, tearoff=False)
+    more_menu.add_command(label="Open the logs folder", command=open_logs)
+    more_menu.add_command(label="Make a debug report (to share when something's wrong)", command=debug_report)
+    more["menu"] = more_menu
+    more.pack(side="right", padx=(0, 6))
     tree.bind("<<TreeviewSelect>>", show_selected)
     tree.bind("<Double-1>", lambda _e: open_report())
 
@@ -821,13 +1125,59 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
         state["shown"] = job_id
         refresh_now()
 
-    frame.select_job = select_job
+    outer.select_job = select_job
     refresh()
     poll()
-    return frame
+    return outer
 
 
 CONSOLES_TAB = "Consoles"
+GUIDE_TAB = "Guide"
+MODELS_TAB = "Models"
+SCHEDULES_TAB = "Schedules"
+GUIDE_FILE = Path(__file__).resolve().parent.parent / "GUIDE.txt"
+
+
+def guide_text(path=None):
+    """GUIDE.txt's text, or a sentence on why it can't be shown."""
+    path = path or GUIDE_FILE
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return f"The guide file isn't there ({path}). Get a complete copy of garlic-queue: it comes with GUIDE.txt."
+
+
+def build_guide_tab(parent, colors):
+    """The step-by-step guide (GUIDE.txt), read-only, with buttons to copy it (to paste into a model) or open it."""
+    import tkinter as tk
+    from tkinter import ttk
+    frame = ttk.Frame(parent, padding=14)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(2, weight=1)
+    ttk.Label(frame, text="How to use garlic-queue, step by step", style="Title.TLabel").grid(row=0, column=0,
+                                                                                         sticky="w")
+    row = ttk.Frame(frame)
+    row.grid(row=1, column=0, sticky="ew", pady=(6, 8))
+    ttk.Label(row, text="This is GUIDE.txt in the garlic-queue folder (garlic-queue guide prints it). Copy it into "
+                        "your model's chat and it can walk you through anything here.", wraplength=620,
+              justify="left").pack(side="left", fill="x", expand=True)
+    box, text = text_box(frame, colors, height=24, read_only=True)
+    text.configure(font="TkFixedFont", wrap="word")
+    box.grid(row=2, column=0, sticky="nsew")
+    set_text(text, guide_text())
+    copied = tk.StringVar(value="")
+
+    def copy_all():
+        frame.clipboard_clear()
+        frame.clipboard_append(guide_text())
+        copied.set("Copied.")
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=3, column=0, sticky="w", pady=(8, 0))
+    ttk.Button(buttons, text="Copy the whole guide", command=copy_all).pack(side="left")
+    ttk.Button(buttons, text="Open GUIDE.txt", command=lambda: open_file(GUIDE_FILE)).pack(side="left", padx=(8, 0))
+    ttk.Label(buttons, textvariable=copied).pack(side="left", padx=(8, 0))
+    return frame
 
 
 def build_panel_tab(parent, build, problem, colors):
@@ -887,65 +1237,218 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
     root.report_callback_exception = window_error
     colors = THEMES.get(theme, THEMES["dark"])
     apply_theme(root, ttk, colors)
-    root.minsize(640, 0)
+    fit_to_screen(root)
     results = queue.Queue()        # background work hands its result to the window through this
 
-    # The connection bar: on every tab, always says whether the model is reachable, in color.
-    bar_colors = {"ok": "#2ea043", "warn": "#d29922", "bad": "#e5534b", "wait": colors["muted"]}
+    # The status bar, on every tab: one line per helper (owner 2026-12-08: "Make sure the ui is more
+    # straightforward", a status line for each of PS4, laptop, PS3 and 360). Each model server (the main one, then
+    # every [servers.NAME]) and each console gets a light, its name and a few words: its state and, for consoles,
+    # how much it has been used. The lines refresh by themselves; click one to go to its tab (and check it again).
+    bar_colors = {"ok": LIGHT_COLORS["ok"], "warn": LIGHT_COLORS["warn"], "bad": LIGHT_COLORS["bad"],
+                  "wait": colors["muted"], "idle": colors["muted"]}
     bar = tk.Frame(root, background=colors["panel"], highlightthickness=0)
     bar.pack(fill="x")
-    bar_dot = tk.Label(bar, text="\u25cf", font=("TkDefaultFont", 16), background=colors["panel"],
+    helper_grid = tk.Frame(bar, background=colors["panel"])
+    helper_grid.pack(fill="x", padx=12, pady=(5, 6))
+    helper_grid.columnconfigure(2, weight=1)
+    helper_rows = {}          # key -> (dot, name, words); keys: "main", "server:NAME", "ps3", "x360"
+    # Under the lines: how many times the consoles have helped so far, all of them together (owner 2026-12-08:
+    # "display a running count of how many times the consoles have helped"). Shown once they have.
+    helped_total = tk.Label(bar, text="", background=colors["panel"], foreground=LIGHT_COLORS["ok"],
+                            font=("TkDefaultFont", 10, "bold"), anchor="w")
+
+    def helper_row(key, name, tab):
+        if key in helper_rows:
+            helper_rows[key][1].configure(text=name)
+            return
+        r = len(helper_rows)
+        dot = tk.Label(helper_grid, text="●", font=("TkDefaultFont", 13), background=colors["panel"],
                        foreground=bar_colors["wait"])
-    bar_dot.pack(side="left", padx=(12, 6), pady=4)
-    bar_text = tk.Label(bar, text="Checking the connection...", font=("TkDefaultFont", 11, "bold"),
-                        background=colors["panel"], foreground=colors["fg"], anchor="w")
-    bar_text.pack(side="left", fill="x", expand=True)
-    bar_button = ttk.Button(bar, text="Check now")
-    bar_button.pack(side="right", padx=8, pady=4)
+        title = tk.Label(helper_grid, text=name, font=("TkDefaultFont", 10, "bold"), background=colors["panel"],
+                         foreground=colors["fg"], anchor="w")
+        words = tk.Label(helper_grid, text="checking...", background=colors["panel"], foreground=colors["fg"],
+                         anchor="w", justify="left", wraplength=600)
+        dot.grid(row=r, column=0, sticky="w")
+        title.grid(row=r, column=1, sticky="w", padx=(4, 14))
+        words.grid(row=r, column=2, sticky="ew")
+        follow_width(words, margin=180)
+        for w in (dot, title, words):
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda _e, t=tab: (show_tab(t), check_now()))
+        helper_rows[key] = (dot, title, words)
+
+    helper_states = {}        # key -> (level, words): what each line says, for the Models tab
+
+    def set_helper(key, level, text):
+        helper_states[key] = (level, text)
+        if key in helper_rows:
+            dot, _, words = helper_rows[key]
+            dot.configure(foreground=bar_colors.get(level, bar_colors["wait"]))
+            words.configure(text=text)
+
+    def forget_helper(key):
+        for w in helper_rows.pop(key, ()):
+            w.destroy()
+
+    helper_row("main", current.server_name or "Model", SETUP_TAB)
+    console_state = {"ps3": "checking", "x360": "checking"}
+    # The Original Xbox's own instruction oracle is planned (not ready yet): its line says so, and that its math
+    # (x87) runs on this PC meanwhile (x87_eval).
+    XBOX_PLANNED = "planned: its own instruction oracle isn't ready yet; its x87 math runs on this PC (x87_eval)"
+
+    def console_rows():
+        for which, name in (("ps3", "PS3"), ("x360", "Xbox 360"), ("xbox", "Original Xbox")):
+            helper_row(which, name, CONSOLES_TAB)
+        set_helper("xbox", "idle", XBOX_PLANNED)
+    console_rows()
+
+    def show_console(which, status):
+        """The Consoles tab says how a console is (every few seconds); its line shows that with the use counts."""
+        console_state[which] = status.get("state") or "checking"
+        refresh_console_line(which)
+
+    def refresh_console_line(which):
+        level, short = consoles.light(console_state[which])
+        try:                                 # how often it's been used through garlic-queue (console_use.py)
+            c = console_use.load(settings_for_jobs().data_path)[which]
+            used = (f"helped {console_use.helped(c):,} times, {c['instructions']:,} instructions run"
+                    if c["calls"] else "not used yet")
+        except Exception:  # noqa: BLE001 - a settings problem shows elsewhere
+            used = ""
+        if console_state[which] in ("unset", "unused") and used == "not used yet":
+            used = ""                        # "not set up" says it all
+        set_helper(which, level, f"{short}  ·  {used}" if used else short)
+
+    def refresh_counts():
+        """The use counts come from a small file other programs add to (a sweep, a script): read it every few
+        seconds so the numbers are live even when nobody opens the Consoles tab."""
+        for which in console_state:
+            refresh_console_line(which)
+        try:                                 # the running count over every console (owner 2026-12-08)
+            total = console_use.total_line(settings_for_jobs().data_path)
+        except Exception:  # noqa: BLE001 - a settings problem shows elsewhere
+            total = ""
+        if total:
+            helped_total.configure(text="✔  " + total)
+            helped_total.pack(fill="x", padx=12, pady=(0, 6))
+        else:
+            helped_total.pack_forget()
+        root.after(4000, refresh_counts)
     checks = queue.Queue()
     check_state = {"busy": False, "last": None}
 
     def show_connection(state, line):
         check_state["last"] = state
-        bar_dot.configure(foreground=bar_colors.get(state, bar_colors["wait"]))
-        bar_text.configure(text=line)
+        set_helper("main", state, line)
         if state == "ok":
-            status_card.configure(text="\u2714  " + line, foreground=bar_colors["ok"])
+            status_card.configure(text="✔  " + line, foreground=bar_colors["ok"])
         else:
-            status_card.configure(text="\u2716  " + line, foreground=bar_colors[state])
+            status_card.configure(text="✖  " + line, foreground=bar_colors[state])
+
+    def show_servers(rows):
+        """rows: [(key, name, level, words)] for the main server's busy note and every [servers.NAME]."""
+        wanted = {key for key, *_ in rows if key != "main"}
+        for key in [k for k in helper_rows if k.startswith("server:") and k not in wanted]:
+            forget_helper(key)
+        for key, name, level, words in rows:
+            if key == "main":
+                if check_state["last"] == "ok" and words:
+                    dot, _, label = helper_rows["main"]
+                    label.configure(text=label.cget("text").split("  ·  ")[0] + "  ·  " + words)
+                    helper_states["main"] = ("ok", label.cget("text"))
+                continue
+            if key not in helper_rows:
+                # New server lines go above the consoles: rebuild the consoles' lines after them.
+                for which in ("ps3", "x360", "xbox"):
+                    forget_helper(which)
+                helper_row(key, name, MODELS_TAB)
+                console_rows()
+                for which in console_state:
+                    refresh_console_line(which)
+            set_helper(key, level, words)
+
+    def server_rows(s):
+        """Each server's state from its health page (no key) and the shared slot locks (no network), with how many
+        questions it has answered (server_use.py). States: ready, answering, off, not paired (no key yet), not set
+        up yet (enabled = false). A laptop running its own benchmark serves only itself, so it shows as off."""
+        from . import server_use
+        rows, planned = [], []
+        for name, table in (s.planned_servers or {}).items():
+            key_file = str(table.get("api_key_file") or "")
+            paired = "" if not key_file else ("key found" if Path(s.resolved(key_file)).is_file()
+                                              else "not paired yet (no key)")
+            words = "  ·  ".join(w for w in (table.get("model") or "planned", "not set up yet (enabled = false)",
+                                             paired, "never asked") if w)
+            planned.append((f"server:{name}", name, "idle", words))
+        if not s.servers:
+            return planned
+        from .pool import ServerPool, thermal_words
+        pool = ServerPool(s)
+        counts = server_use.load(pool.folder)
+        for m in pool.members:
+            used = server_use.short(counts.get(m.name))
+            if m.name == "main":
+                rows.append(("main", m.title, "ok", "  ·  ".join(w for w in (
+                    "answering a question now" if m.busy() else "", used) if w)))
+                continue
+            heat = ""
+            if m.unpaired:
+                level, state = "warn", "not paired: its key isn't here yet, so it's never asked"
+            elif not m.is_on():
+                level, state = "bad", (f"off: not answering at {address_of(m.s)} right now (switched off, asleep "
+                                       "or running its own benchmark); questions go to the others meanwhile")
+            else:
+                heat = thermal_words(m.thermal())        # a laptop's heat (thermal_path), "" for others
+                if m.cooling():
+                    level, state, heat = "warn", f"{m.s.model or 'connected'}  ·  {heat}", ""
+                elif m.busy():
+                    level, state = "ok", f"{m.s.model or 'connected'}  ·  answering a question now"
+                else:
+                    level, state = "ok", f"{m.s.model or 'connected'}  ·  ready"
+            rows.append((f"server:{m.name}", m.title, level, "  ·  ".join(w for w in (state, heat, used) if w)))
+        return rows + planned
 
     def check_now():
         if check_state["busy"]:
             return
         check_state["busy"] = True
         s, saved = settings_for_jobs(), target.is_file()
+        helper_row("main", s.server_name or "Model", SETUP_TAB)
 
         def work():
             try:
-                checks.put(connection_check(s, saved=saved))
+                checks.put(("main", connection_check(s, saved=saved)))
             except Exception as e:  # noqa: BLE001
-                checks.put(("bad", f"Couldn't check the connection: {e}"))
+                checks.put(("main", ("bad", f"Couldn't check the connection: {e}")))
+            try:
+                checks.put(("servers", server_rows(s)))
+            except Exception as e:  # noqa: BLE001 - a bad [servers] table shows on the main line
+                checks.put(("main", ("bad", f"The extra servers' settings have a problem: {e}")))
+            checks.put(("done", None))
         threading.Thread(target=work, daemon=True).start()
 
     def poll_checks():
-        try:
-            state, line = checks.get_nowait()
-        except queue.Empty:
-            pass
-        else:
-            check_state["busy"] = False
-            show_connection(state, line)
+        while True:
+            try:
+                kind, value = checks.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "main":
+                show_connection(*value)
+            elif kind == "servers":
+                show_servers(value)
+            else:
+                check_state["busy"] = False
         root.after(200, poll_checks)
 
     def check_every():
         check_now()
         root.after(15_000, check_every)
-    bar_button.configure(command=check_now)
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True)
-    frame = ttk.Frame(notebook, padding=14)
-    notebook.add(frame, text=SETUP_TAB)
+    setup_outer, frame = scroll_area(notebook, colors, padding=14)
+    notebook.add(setup_outer, text=SETUP_TAB)
     frame.columnconfigure(0, weight=1)
 
     # --- the simple part: where the model runs, as two plain choices
@@ -1031,6 +1534,14 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
     find_button.grid(row=row - 1, column=2, sticky="w", padx=(8, 0))
     entry("context_tokens", "Context (tokens)", current.context_tokens, "0 = ask the server")
     entry("api_key_env", "Key variable name", current.api_key_env, "only the NAME, never the key")
+    # Or save the key once (keys.py): a private file outside the garlic-queue folder, so a window opened from a
+    # shortcut has it too. Typed hidden, never shown again.
+    ttk.Label(advanced, text="Key").grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+    key_typed = tk.StringVar(value="")
+    ttk.Entry(advanced, textvariable=key_typed, show="•").grid(row=row, column=1, sticky="ew", pady=3)
+    save_key_button = ttk.Button(advanced, text="Save key")
+    save_key_button.grid(row=row, column=2, sticky="w", padx=(8, 0))
+    row += 1
     key_line = tk.StringVar(value=key_status(current))
     ttk.Label(advanced, textvariable=key_line, style="Muted.TLabel").grid(row=row, column=1, columnspan=2, sticky="w")
     row += 1
@@ -1114,10 +1625,13 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
             elif not result:
                 say("The server lists no models. Type the name yourself, or load a model in the server first.")
             else:
-                fields["model"][1].configure(values=result)
+                fields["model"][1].configure(values=list(result))
                 if not fields["model"][0].get():
-                    fields["model"][0].set(result[0])
-                say("Models found: " + ", ".join(result[:12]) + (" ..." if len(result) > 12 else ""))
+                    fields["model"][0].set(pick_model("", result))
+                say("Models found: " + ", ".join(result[:12]) + (" ..." if len(result) > 12 else "")
+                    + (f". Running now: {result.running}. Leave the model name empty to use whichever one is "
+                       "running (naming the other makes the server switch models, which takes a while)."
+                       if result.marks_loaded and result.running else ""))
         elif kind == "test":
             say(str(result))
         elif kind == "connect":
@@ -1175,6 +1689,25 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         show_tab(ASK_TAB)
         root.after(300, check_now)
 
+    def on_save_key():
+        """Saves the typed key privately (keys.py) and points the settings at it; the box is emptied at once."""
+        nonlocal current
+        from . import keys
+        typed_key, _ = key_typed.get(), key_typed.set("")
+        try:
+            if not target.is_file():
+                save_form(target, form_to_settings(form(), base=current))
+            path = keys.save(target, typed_key, "main")
+            current = config.load(str(target), environ={})
+        except (OSError, ValueError, RuntimeError) as e:
+            say(f"Key not saved: {logs.mask(e)}")
+            return
+        finally:
+            del typed_key
+        key_line.set(key_status(current))
+        say(f"Key saved in {path} (only your account can read it; it's not in the garlic-queue folder).")
+        root.after(300, check_now)
+
     def settings_for_jobs():
         """What Setup shows if it is valid, else what was loaded, so the Jobs tab follows a changed address."""
         try:
@@ -1198,8 +1731,29 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         show_tab(JOBS_TAB)
     notebook.add(build_ask_tab(notebook, settings_for_jobs, colors, on_queued=queued), text=ASK_TAB)
     notebook.add(jobs_tab, text=JOBS_TAB)
+    from . import models_tab      # each model server's current question and last answers (owner 2026-12-08)
+    notebook.add(models_tab.build(notebook, settings_for_jobs, colors, state_of=helper_states.get), text=MODELS_TAB)
+    from . import schedules_tab   # hands-off jobs that write a status file (owner 2026-12-08, docs/JOB-STATUS.md)
+    notebook.add(schedules_tab.build(notebook, settings_for_jobs, colors, settings_file=target,
+                                     state_of=helper_states.get), text=SCHEDULES_TAB)
+    def servers_moved(names):
+        """Find my consoles saved a model server's new address: use it from now on (the form, the extra servers)."""
+        nonlocal current
+        try:
+            fresh = config.load(str(target), environ={})
+        except (OSError, ValueError, RuntimeError):
+            return
+        current = replace(current, servers=fresh.servers, planned_servers=fresh.planned_servers)
+        if "main" in names:
+            fields["base_url"][0].set(fresh.base_url)
+            typed.set(address_of(fresh))
+        root.after(300, check_now)
+
     from . import consoles_tab
-    notebook.add(consoles_tab.build(notebook, settings_for_jobs, target, colors), text=CONSOLES_TAB)
+    notebook.add(consoles_tab.build(notebook, settings_for_jobs, target, colors, on_status=show_console,
+                                    on_servers_moved=servers_moved), text=CONSOLES_TAB)
+    notebook.add(build_guide_tab(notebook, colors), text=GUIDE_TAB)
+    wrap_labels(root)              # the built-in tabs' wrapping labels reflow with the window from here on
     for title, build, problem in load_panels():
         notebook.add(build_panel_tab(notebook, build, problem, colors), text=title)
     wanted = tab or (ASK_TAB if target.is_file() else SETUP_TAB)
@@ -1217,8 +1771,10 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
     find_button.configure(command=on_find)
     test_button.configure(command=on_test)
     save_button.configure(command=on_save)
+    save_key_button.configure(command=on_save_key)
     root.after(150, poll)
     poll_checks()
     root.after(400, check_every)
+    root.after(1500, refresh_counts)
     root.mainloop()
     return 0

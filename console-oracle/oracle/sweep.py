@@ -4,6 +4,11 @@ A sweep is described by (op, mode, seed, start, count, field, base operands). Th
 returns one hash; this module rebuilds any case's inputs, so a mismatch can be narrowed
 down and replayed with /exec-bin, and so your own emulator or recompiler can compute the
 same hash for the same sweep (see `sweep_hash` and README.md).
+
+Masks (optional) say which output bits are hashed: each word is ANDed with its mask first, so a
+model that keeps only some bits (no FPSCR, CR0 but not the rest of CR, the low word of a result
+the ISA defines only there) can still be compared at full speed. Missing masks are all ones,
+which hashes exactly like a sweep without masks.
 """
 from __future__ import annotations
 
@@ -13,6 +18,17 @@ M64 = (1 << 64) - 1
 HASH_INIT = 0x6A09E667F3BCC908
 FIELDS = ("vd", "va", "vb", "vc", "fd", "fa", "fb", "fc", "rd", "ra", "rb", "rc")
 VKEYS, FKEYS, RKEYS = ("vd", "va", "vb", "vc"), ("fd", "fa", "fb", "fc"), ("rd", "ra", "rb", "rc")
+MASK_KEYS = ("vd", "vscr", "fd", "fpscr", "rd", "xer", "cr")   # sent as mask_vd, mask_vscr, ...
+
+
+def full_masks(masks: dict | None = None) -> dict:
+    """Every mask, missing ones all ones; values may be ints or "0x..." strings."""
+    out = {k: M64 for k in MASK_KEYS}
+    for k, v in (masks or {}).items():
+        if k not in out:
+            raise ValueError(f"unknown sweep mask {k!r} (masks: {', '.join(MASK_KEYS)})")
+        out[k] = (int(v, 0) if isinstance(v, str) else int(v)) & M64
+    return out
 
 
 def mix64(z: int) -> int:
@@ -117,26 +133,37 @@ def feed(h: int, w: int) -> int:
     return mix64(h + (w & M64) + 0x9E3779B97F4A7C15)
 
 
-def hash_case(h: int, out: dict, cls: int) -> int:
-    """Fold one case's outputs (as /exec-bin returns them) into the running hash."""
+def hash_case(h: int, out: dict, cls: int, masks: dict | None = None) -> int:
+    """Fold one case's outputs (as /exec-bin returns them) into the running hash. `masks` from full_masks();
+    a field whose mask is 0 may be missing from `out`."""
+    m = masks or _ALL
+
+    def get(k: str) -> int:
+        return out[k] if m[k] else 0
+
     if cls & VEC:
-        h = feed(h, out["vd"] >> 64)
-        h = feed(h, out["vd"] & M64)
-        h = feed(h, out["vscr"] & 0xFFFFFFFF)
+        vd = get("vd")
+        h = feed(h, (vd >> 64) & m["vd"])
+        h = feed(h, vd & M64 & m["vd"])
+        h = feed(h, get("vscr") & 0xFFFFFFFF & m["vscr"])
     if cls & FPU:
-        h = feed(h, out["fd"])
-        h = feed(h, out["fpscr"] & 0xFFFFFFFF)
+        h = feed(h, get("fd") & m["fd"])
+        h = feed(h, get("fpscr") & 0xFFFFFFFF & m["fpscr"])
     if cls & GPR:
-        h = feed(h, out["rd"])
-        h = feed(h, out["xer"])
+        h = feed(h, get("rd") & m["rd"])
+        h = feed(h, get("xer") & m["xer"])
     if cls & CR:
-        h = feed(h, out["cr"])
+        h = feed(h, get("cr") & m["cr"])
     return h
 
 
-def sweep_hash(op: Op, outputs) -> int:
+_ALL = full_masks()
+
+
+def sweep_hash(op: Op, outputs, masks: dict | None = None) -> int:
     """The sweep hash of a sequence of output dicts, in case order (for your own model)."""
+    m = full_masks(masks)
     h = HASH_INIT
     for out in outputs:
-        h = hash_case(h, out, op.cls)
+        h = hash_case(h, out, op.cls, m)
     return h

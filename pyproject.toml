@@ -21,4 +21,4 @@ garlic-queue = "garlic_queue.cli:main"
 packages = ["garlic_queue", "garlic_queue.tasks"]
 
 [tool.setuptools.package-data]
-garlic_queue = ["config.example.toml"]
+garlic_queue = ["config.example.toml", "builtin_modules/*.py", "data/*.tsv"]

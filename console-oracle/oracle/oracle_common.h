@@ -11,6 +11,7 @@ typedef struct {
     int16_t imm[2];
     uint8_t cls;
     uint32_t word;
+    uint8_t mem;    /* memory entries: access size | ORACLE_MEM_SELF_ALIGN | ORACLE_MEM_UNALIGNED_OK */
 } oracle_op_t;
 
 /* What an op touches (matches ops_table.py). */
@@ -21,6 +22,17 @@ typedef struct {
 #define ORACLE_XER   16
 #define ORACLE_VSCR  32
 #define ORACLE_FPSCR 64
+#define ORACLE_MEM   128 /* reads or writes memory: only the scratch buffer below (Xbox 360 only) */
+
+/* Memory entries. The runner sets rA (r6) to the scratch buffer and clamps rB (r7, the offset) so the access stays
+ * inside it; nothing else in memory can be reached. The buffer is aligned to its size, so it sits in one page and an
+ * address's low bits equal the offset's. */
+#define ORACLE_SCRATCH_SIZE      256
+#define ORACLE_MEM_SIZE_MASK     0x3F
+#define ORACLE_MEM_SELF_ALIGN    0x80
+#define ORACLE_MEM_UNALIGNED_OK  0x40
+/* oracle_state_t.mem_flags (from the request): allow an unaligned offset for an ORACLE_MEM_UNALIGNED_OK entry. */
+#define ORACLE_MEMF_UNALIGNED    1u
 
 /* Register file seen by the instruction. Offsets are used by the runner's
  * assembly; oracle_common.c checks them at compile time. */
@@ -36,7 +48,8 @@ typedef struct __attribute__((aligned(16))) {
     uint64_t gpr[4];        /* 168  r5..r8 = rD rA rB rC */
     uint64_t xer;           /* 200 */
     uint32_t cr;            /* 208 */
-    uint32_t pad[3];
+    uint32_t mem_flags;     /* 212  ORACLE_MEMF_*, read by the runner, not by the instruction */
+    uint32_t pad[2];
 } oracle_state_t;
 
 /* Binary batch record (POST /exec-bin): ORACLE_REC_SIZE bytes, big-endian.
@@ -47,11 +60,18 @@ typedef struct __attribute__((aligned(16))) {
  *  16  u64  XER
  *  24  u64  rD rA rB rC
  *  56  u64  fD fA fB fC (bit patterns)
- *  88  u32  reserved (reply: the instruction word), u32 reserved
+ *  88  u32  reserved (reply: the instruction word)
+ *  92  u32  memory entries: ORACLE_MEMF_* flags (reply: CRC-32 of the scratch buffer afterwards, else 0)
  *  96  16B  vD vA vB vC
  */
 #define ORACLE_REC_SIZE  160
 #define ORACLE_MAX_BATCH 400
+
+/* Memory batch record (POST /exec-mem, Xbox 360): a 160-byte record as above, then the 256-byte scratch buffer
+ * (in: its contents before the instruction; reply: after). For memory entries rB is the offset into the buffer;
+ * the reply's rA is 0 and its rB is the offset actually used (clamped, and aligned unless the flags allow). */
+#define ORACLE_MEM_REC_SIZE  (ORACLE_REC_SIZE + ORACLE_SCRATCH_SIZE)
+#define ORACLE_MEM_MAX_BATCH 150
 
 typedef struct {
     int status;
@@ -68,7 +88,12 @@ extern const char oracle_target[];
 void oracle_run(oracle_state_t *s, uint32_t index);
 int oracle_find_op(const char *name, int nimm, const int *imm);
 
-/* Handles GET /ops, GET /ops-list, POST /exec, POST /exec-bin and POST /sweep. `head` is the request line
+/* Short text about the last instruction call ("fadds -> 3.5", "batch of 40 instructions"), set by the
+ * handlers below and the compact forms, for the TV screen's list of recent calls. No address or key in it. */
+#define ORACLE_CALL_TEXT 72
+extern char oracle_last_call[ORACLE_CALL_TEXT];
+
+/* Handles GET /ops, GET /ops-list, POST /exec, POST /exec-bin, POST /exec-mem and POST /sweep. `head` is the request line
  * and headers (NUL-terminated). Returns 1 and fills *r when the path is one of
  * these, 0 otherwise. The caller checks the API key first. */
 int oracle_route(const char *head, const uint8_t *body, size_t body_len, oracle_reply_t *r);
@@ -89,6 +114,18 @@ const char *oracle_model(void);
 uint64_t oracle_sweep(const oracle_state_t *base, uint32_t index, int counter_field, uint64_t seed,
                       uint64_t start, uint64_t count);
 uint64_t oracle_sweep_hash_case(uint64_t h, const oracle_state_t *s, uint8_t cls);
+/* Sweep masks: which output bits a sweep hashes (a model that keeps only some of them, or a field the ISA
+ * leaves undefined, can still be compared). Each word is ANDed before it goes into the hash, so all ones
+ * (the default) hashes exactly as a sweep without masks, and 0 still feeds a 0: the hash always takes the
+ * same words per case. vd applies to both 64-bit halves of vD. */
+typedef struct {
+    uint64_t vd, vscr, fd, fpscr, rd, xer, cr;
+} oracle_sweep_masks_t;
+#define ORACLE_SWEEP_MASKS_ALL {~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull}
+uint64_t oracle_sweep_hash_case_masked(uint64_t h, const oracle_state_t *s, uint8_t cls,
+                                       const oracle_sweep_masks_t *m);
+uint64_t oracle_sweep_masked(const oracle_state_t *base, uint32_t index, int counter_field, uint64_t seed,
+                             uint64_t start, uint64_t count, const oracle_sweep_masks_t *m);
 uint64_t oracle_f32_to_f64_bits(uint32_t w);
 
 /* GET / and GET /index.html: the web page (no key needed; it asks for one). */

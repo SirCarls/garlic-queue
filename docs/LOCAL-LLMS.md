@@ -5,11 +5,12 @@ including LM Studio, Ollama, llama.cpp and vLLM. So can cloud services such as G
 starts from nothing and covers each one, step by step.
 
 You only need **one** of these. If you're unsure, start with **LM Studio**: it's free, it has a normal window with
-buttons, and it runs on Windows, macOS and Linux.
+buttons, and it runs on Windows, macOS and Linux. Starting from nothing, or using **Garlic LLM on a PS4**? Follow
+[START-HERE.md](START-HERE.md) instead: it covers both, step by step.
 
 > **Commands here are written as `garlic-queue ...`.** If you use the no-install launcher from the README's quick
-> start, type `.\garlic.bat ...` (Windows PowerShell) or `./garlic.sh ...` (Linux) instead, in a terminal opened
-> in the garlic-queue folder.
+> start, type `.\garlic.bat ...` (Windows PowerShell) or `./garlic.sh ...` (macOS and Linux) instead, in a
+> terminal opened in the garlic-queue folder.
 
 The same three settings are filled in every time, in the settings file that `garlic-queue init` makes (README
 step 5):
@@ -27,7 +28,10 @@ Prefer clicking to editing? `garlic-queue setup` (or double-clicking `garlic.bat
 whose **Connect** tab does it all with one button: **Find it on this computer** looks for LM Studio, Ollama or
 llama.cpp, picks the model, asks a test question and saves the settings; for a PS4 or another computer, type its
 address and press **Connect** (README step 5). It tells you in plain words what works and what doesn't. The three
-settings themselves are under **Show advanced settings**.
+settings themselves are under **Show advanced settings**. For Garlic LLM, use those advanced settings and leave
+`model` empty ([START-HERE.md, Part 7A](START-HERE.md#part-7a-connect-to-garlic-llm-on-a-ps4)): **Connect** saves
+the first model the server lists, and on Garlic's package with both models, naming the one that isn't running
+makes the PS4 switch to it.
 
 ## Contents
 
@@ -391,7 +395,7 @@ While the agent app has garlic-queue open, garlic-queue also works through the q
 (In this file every `\` in a Windows folder name is written twice, as shown. If `py` isn't found, use
 `"command": "python"` and leave out `"-3"`.)
 
-**Linux:**
+**macOS and Linux:**
 
 ```json
 {
