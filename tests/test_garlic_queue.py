@@ -9,6 +9,8 @@ import io
 import json
 import os
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -66,7 +68,7 @@ class FakeServer:
                 if self.path == "/props":
                     return self._send(200, {"default_generation_settings": {"n_ctx": outer.n_ctx}})
                 if self.path == "/v1/models":
-                    return self._send(200, {"data": [{"id": "fake"}]})
+                    return self._send(200, {"data": getattr(outer, "models", None) or [{"id": "fake"}]})
                 self._send(404, {})
 
             def do_POST(self):
@@ -419,6 +421,26 @@ class ClientTests(TempDirCase):
         finally:
             srv.close()
 
+    def test_connection_bar_key_missing_or_refused(self):
+        """Owner 2026-12-08: the bar was red ("wants a key") while the key worked elsewhere: the window had been
+        opened from the app menu, where the key's variable isn't set. The bar now says which of the two it is."""
+        import urllib.error
+        from garlic_queue import gui
+
+        def refuse(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+        s = config.Settings(base_url="http://127.0.0.1:9", api_key_env="GQ_TEST_KEY_VAR")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GQ_TEST_KEY_VAR", None)
+            state, line = gui.connection_check(s, opener=refuse)
+            self.assertEqual(state, "bad")
+            self.assertIn("GQ_TEST_KEY_VAR isn't set where this window was opened", line)
+            os.environ["GQ_TEST_KEY_VAR"] = "not-the-right-one"
+            state, line = gui.connection_check(s, opener=refuse)
+            self.assertEqual(state, "bad")
+            self.assertIn("refused the key in GQ_TEST_KEY_VAR", line)
+            self.assertNotIn("not-the-right-one", line)
+
     def test_connect_button(self):
         """The one-button setup: finds the program on this computer or at a typed address, in plain words."""
         from garlic_queue import gui
@@ -442,6 +464,19 @@ class ClientTests(TempDirCase):
             settings, message = gui.connect(base, "127.0.0.1:9")
             self.assertIsNone(settings)
             self.assertIn("Nothing answered", message)
+            # A server that says which of its models is running (Garlic LLM's package with both models): the
+            # running one is listed first and the model setting stays empty, so the server never switches models.
+            srv.models = [{"id": "a-big", "loaded": False}, {"id": "b-small", "loaded": True}]
+            listed = gui.model_ids(config.Settings(base_url=srv.url))
+            self.assertEqual((list(listed), listed.marks_loaded, listed.running), (["b-small", "a-big"], True,
+                                                                                   "b-small"))
+            settings, message = gui.connect(base, srv.url)
+            self.assertEqual(settings.model, "")
+            self.assertIn("(model b-small)", message)
+            self.assertEqual(gui.connection_check(settings), ("ok", f"Connected to b-small at "
+                                                                    f"{gui.address_of(settings)}"))
+            self.assertEqual(gui.connect(replace(base, model="a-big"), srv.url)[0].model, "a-big")  # asked for
+            self.assertEqual(gui.pick_model("", ["x", "y"]), "x")             # no loaded marks: the first one
         finally:
             srv.close()
 
@@ -615,7 +650,8 @@ class QueueTests(TempDirCase):
             with mock.patch.object(config, "BUNDLED_ORACLE", "no-such-folder"):
                 self.assertIn("not found", consoles.oracle_problem(config.Settings()))
             self.assertIn("oracle_dir doesn't point", consoles.oracle_problem(config.Settings(oracle_dir=d)))
-            s = config.Settings(oracle_dir="oracle", base_dir=d)            # relative to the settings file
+            s = config.Settings(oracle_dir="oracle", base_dir=d,             # relative to the settings file
+                                data_dir=str(Path(d) / "data"))
             self.assertIsNone(consoles.oracle_problem(s))
             found = consoles.consoles(s, environ={})
             self.assertEqual(list(found), ["ps3"])
@@ -628,6 +664,27 @@ class QueueTests(TempDirCase):
             self.assertIn("Falcon", consoles.status_lines(s, environ={"PS3_API_KEY": env_key})[0])
             self.assertIn("isn't a private-network address",
                           consoles.status_lines(replace(s, ps3_url="http://8.8.8.8:8080"), environ={})[0])
+            # The window's online lights: the same answers as one word each, and a key fingerprint, never the key.
+            self.assertEqual(consoles.console_status(s, "ps3", environ={})["state"], "wrong-key")
+            online = consoles.console_status(s, "ps3", environ={"PS3_API_KEY": env_key})
+            self.assertEqual((online["state"], online["model"]), ("online", "Falcon"))  # no table here: not judged
+            self.assertEqual(consoles.console_status(s, "x360", environ={})["state"], "unset")
+            self.assertIsNone(consoles.console_ident(s, "x360", environ={}))
+            ident = consoles.console_ident(s, "ps3", environ={})
+            self.assertNotIn(fake_key, json.dumps(ident))
+            self.assertNotEqual(ident, consoles.console_ident(s, "ps3", environ={"PS3_API_KEY": env_key}))
+            self.assertEqual(consoles.light("online"), ("ok", "online"))
+            self.assertEqual(consoles.light("offline")[0], "bad")
+            self.assertEqual(consoles.light("http-500")[0], "warn")
+            closed = replace(s, ps3_url="http://127.0.0.1:9")                  # nothing listens there
+            self.assertEqual(consoles.console_status(closed, "ps3", environ={})["state"], "offline")
+            (folder / "oracle").mkdir()
+            (folder / "oracle" / "ops_table.py").write_text(
+                "def table(which):\n    return [which]\ndef table_hash(ops):\n    return 'expected-hash'\n")
+            consoles._TABLE_MODULES.clear()
+            self.assertEqual(consoles.console_status(s, "ps3", environ={"PS3_API_KEY": env_key})["state"],
+                             "rebuild")                                     # answers, but not with this table
+            self.assertFalse(list((folder / "oracle").glob("__pycache__")))   # no cache files left in its folder
             argv, env = consoles.client_command(s, "selftest", environ={})
             self.assertNotIn(fake_key, " ".join(argv))                     # keys never on the command line
             self.assertEqual(env["PS3_API_KEY"], fake_key)
@@ -636,6 +693,9 @@ class QueueTests(TempDirCase):
             self.assertIn(f"--ps3 http://127.0.0.1:{port}", output)
             self.assertIn("ps3 key ***", output)                            # wiped even if the client prints it
             self.assertNotIn(fake_key, output)
+            from garlic_queue import console_use
+            used = console_use.load(s.data_path)
+            self.assertEqual((used["ps3"]["calls"], used["ps3"]["instructions"], used["x360"]["calls"]), (1, 0, 0))
             with self.assertRaises(ValueError):
                 consoles.client_command(s, "compare", environ={})          # needs both consoles
             with self.assertRaises(ValueError):
@@ -653,8 +713,25 @@ class QueueTests(TempDirCase):
             self.assertIn("exec --op fres --operands", text)
             self.assertIn("--imm 1,2", text)
             self.assertNotIn(fake_key, text)
+            self.assertEqual((console_use.load(s.data_path)["ps3"]["calls"],
+                              console_use.load(s.data_path)["ps3"]["instructions"]), (2, 1))
+            saved = (Path(s.data_path) / console_use.FILE).read_text(encoding="utf-8")
+            self.assertNotIn("127.0.0.1", saved)                             # counts and dates only
+            self.assertNotIn(fake_key, saved)
+            self.assertIn("helped 2 times (2 calls), 1 instructions run", console_use.summary(s.data_path, "ps3"))
+            self.assertEqual(console_use.totals(s.data_path)[:2], (2, 1))
+            self.assertEqual(console_use.total_line(s.data_path), "The consoles have helped 2 times: 1 instructions run")
+            ask = next(t for t in server.tools() if t["name"] == "ask_model")
+            self.assertIn("consoles", ask["inputSchema"]["properties"])          # offered: a console is set up
             plain = McpServer(replace(off, data_dir=str(Path(d) / "data")), run_queue=False, log=lambda m: None)
             self.assertNotIn("oracle_exec", {t["name"] for t in plain.tools()})
+            # Nothing set up: no helper options, and the whole list stays small for agents on small models.
+            ask = next(t for t in plain.tools() if t["name"] == "ask_model")
+            self.assertFalse({"consoles", "wiki"} & set(ask["inputSchema"]["properties"]))
+            self.assertLess(len(json.dumps(plain.tools())), 12000)                 # every console's helper tools
+            small = McpServer(replace(off, data_dir=str(Path(d) / "data"), tool_profile="none"), run_queue=False,
+                              log=lambda m: None)
+            self.assertLess(len(json.dumps(small.tools())), 6500)                  # the small-model setup
             self.assertTrue(plain.call_tool("oracle_exec", {"op": "fres"})["isError"])
             self.assertEqual(gui.CONSOLES_TAB, "Consoles")
 
@@ -1448,7 +1525,11 @@ class FakeLibzim:
         def get_entry_by_title(self, title):
             return self.get_entry_by_path(title)
 
+        main_entry = property(lambda self: FakeLibzim.Entry("Moon"))
+
         def get_metadata(self, name):
+            if name != "Title":
+                raise KeyError(name)
             return b"Test Encyclopedia"
 
     class SuggestionSearcher:
@@ -1473,6 +1554,261 @@ class FakeLibzim:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
+
+
+
+def make_zim(path, entries, minor=1, compression="xz", main=None, parts=0):
+    """Writes a small but complete .zim file the way the openZIM specification lays one out, so the built-in
+    reader is tested on a real file. entries: dicts with ns, path, title (optional), and either mime + content
+    or redirect (a path in the same namespace). parts > 0 splits it into name.zimaa, name.zimab, ..."""
+    import hashlib
+    import lzma
+    mimes = sorted({e["mime"] for e in entries if "mime" in e})
+    ents = sorted(entries, key=lambda e: (e["ns"].encode(), e["path"].encode()))
+    where = {(e["ns"], e["path"]): i for i, e in enumerate(ents)}
+    blobs, blob_of = [], {}
+    for i, e in enumerate(ents):
+        if "content" in e:
+            blob_of[i] = len(blobs)
+            blobs.append(e["content"])
+    offsets, pos = [], 4 * (len(blobs) + 1)
+    for b in blobs:
+        offsets.append(pos)
+        pos += len(b)
+    offsets.append(pos)
+    data = b"".join(struct.pack("<I", o) for o in offsets) + b"".join(blobs)
+    if compression == "xz":
+        cluster = bytes([4]) + lzma.compress(data, format=lzma.FORMAT_XZ)
+    elif compression == "zstd":
+        cluster = bytes([5]) + subprocess.run(["zstd", "-q", "-c"], input=data, capture_output=True,
+                                              check=True).stdout
+    else:
+        cluster = bytes([1]) + data
+    dirents = []
+    for i, e in enumerate(ents):
+        if "redirect" in e:
+            d = struct.pack("<HBcII", 0xFFFF, 0, e["ns"].encode(), 0, where[(e["ns"], e["redirect"])])
+        else:
+            d = struct.pack("<HBcIII", mimes.index(e["mime"]), 0, e["ns"].encode(), 0, 0, blob_of[i])
+        dirents.append(d + e["path"].encode() + b"\0" + e.get("title", "").encode() + b"\0")
+    by_title = sorted(range(len(ents)), key=lambda i: (ents[i]["ns"].encode(),
+                                                       (ents[i].get("title") or ents[i]["path"]).encode()))
+    mime_list = b"".join(m.encode() + b"\0" for m in mimes) + b"\0"
+    path_ptr = 80 + len(mime_list)
+    title_ptr = path_ptr + 8 * len(ents)
+    dirent_at, p = [], title_ptr + 4 * len(ents)
+    for d in dirents:
+        dirent_at.append(p)
+        p += len(d)
+    cluster_ptr = p
+    cluster_at = cluster_ptr + 8
+    checksum_at = cluster_at + len(cluster)
+    main_index = where[main] if main else 0xFFFFFFFF
+    header = struct.pack("<IHH16sIIQQQQIIQ", 72173914, 6, minor, b"\x01" * 16, len(ents), 1, path_ptr, title_ptr,
+                         cluster_ptr, 80, main_index, 0xFFFFFFFF, checksum_at)
+    body = (header + mime_list + b"".join(struct.pack("<Q", o) for o in dirent_at)
+            + b"".join(struct.pack("<I", i) for i in by_title) + b"".join(dirents)
+            + struct.pack("<Q", cluster_at) + cluster)
+    body += hashlib.md5(body).digest()
+    path = Path(path)
+    if not parts:
+        path.write_bytes(body)
+        return path
+    size = -(-len(body) // parts)
+    for n in range(parts):
+        Path(str(path) + "a" + "abcdefghijklmnopqrstuvwxyz"[n]).write_bytes(body[n * size:(n + 1) * size])
+    return path
+
+
+GERMAN = [
+    {"ns": "C", "path": "Mond", "title": "Mond", "mime": "text/html",
+     "content": "<html><body><h1>Mond</h1><p>Der Mond ist der einzige natürliche Satellit der Erde.</p>"
+                "<script>alert(1)</script></body></html>".encode()},
+    {"ns": "C", "path": "Erdmond", "redirect": "Mond"},
+    {"ns": "C", "path": "Hauptseite", "title": "Hauptseite", "mime": "text/html",
+     "content": b"<p>Willkommen</p>"},
+    {"ns": "C", "path": "Bild.png", "mime": "image/png", "content": b"\x89PNG"},
+    {"ns": "M", "path": "Title", "mime": "text/plain", "content": "Wikipedia (Deutsch)".encode()},
+    {"ns": "M", "path": "Language", "mime": "text/plain", "content": b"deu"},
+    {"ns": "M", "path": "Counter", "mime": "text/plain", "content": b"text/html=2;image/png=1"},
+]
+OLD_ENGLISH = [
+    {"ns": "A", "path": "Moon", "title": "Moon", "mime": "text/html",
+     "content": b"<p>The Moon is Earth's only natural satellite.</p>"},
+    {"ns": "A", "path": "Luna", "redirect": "Moon"},
+    {"ns": "M", "path": "Language", "mime": "text/plain", "content": b"eng"},
+]
+
+
+class ZimReaderTests(TempDirCase):
+    """The built-in .zim reader (zimfile.py) and the wiki around it, on real files, with no libzim: any language,
+    old and new layouts, split files, odd file names, and every way a file can be missing or broken."""
+
+    def setUp(self):
+        super().setUp()
+        self.no_libzim = mock.patch("garlic_queue.wiki._import_libzim", return_value=None)
+        self.no_libzim.start()
+
+    def tearDown(self):
+        self.no_libzim.stop()
+        super().tearDown()
+
+    def test_any_language_and_odd_paths(self):
+        from garlic_queue.wiki import WikiHelper, ZimWiki
+        folder = self.tmp / "Meine Bücher" / "wiki ü 百科"
+        folder.mkdir(parents=True)
+        zim = make_zim(folder / "wikipedia_de_all_nopic_2026-06.zim", GERMAN, main=("C", "Hauptseite"))
+        w = ZimWiki(str(zim))
+        self.assertIn("einzige natürliche Satellit", w.get("Mond"))
+        self.assertIn("einzige natürliche Satellit", w.get("Erdmond"))        # redirect followed
+        self.assertIn("einzige natürliche Satellit", w.get("mond"))           # capitalization fixed
+        self.assertNotIn("alert", w.get("Mond"))                              # scripts never reach the model
+        self.assertEqual(w.suggest("Mo"), [("Mond", "Mond")])
+        facts = w.info()
+        self.assertEqual((facts["title"], facts["language"], facts["article_count"], facts["reader"]),
+                         ("Wikipedia (Deutsch)", "German", 2, "built-in reader"))
+        self.assertIn("Willkommen", w.get_any())
+        self.assertIn("unavailable (that entry is a image/png", w.excerpt_for_model("Bild.png"))
+        self.assertIn("unavailable (not found)", w.excerpt_for_model("Moon"))
+        helper = WikiHelper(w, 2)
+        self.assertIn("in German: use article titles in German", helper.prompt())
+
+    def test_old_layout_and_split_files(self):
+        from garlic_queue.wiki import WikiHelper, ZimWiki, wiki_ready
+        zim = make_zim(self.tmp / "old.zim", OLD_ENGLISH, minor=0, compression="none", parts=3)
+        self.assertFalse(zim.exists())                                        # only old.zimaa, .zimab, .zimac
+        w = ZimWiki(str(zim))
+        self.assertIn("only natural satellite", w.get("Luna"))
+        self.assertIn("only natural satellite", ZimWiki(str(zim) + "aa").get("moon"))
+        self.assertTrue(wiki_ready(config.Settings(wiki_zim=str(zim))))
+        self.assertNotIn("encyclopedia is in", WikiHelper(w, 1).prompt())     # English: no note
+
+    def test_zstd_files(self):
+        from garlic_queue import zimfile
+        from garlic_queue.wiki import ZimWiki
+        if not shutil.which("zstd"):
+            self.skipTest("no zstd program to make the test file")
+        zim = make_zim(self.tmp / "new.zim", GERMAN, compression="zstd")
+        self.assertIn("Satellit", ZimWiki(str(zim)).get("Mond"))
+        from garlic_queue import wiki
+        wiki._ARTICLE_CACHE.clear()                                          # read it again, not from memory
+        with mock.patch.object(zimfile, "_zstd_decoder", return_value=None):  # nothing here can read zstd
+            w = ZimWiki(str(zim))
+            text = w.excerpt_for_model("Mond")
+            self.assertIn("unavailable", text)
+            self.assertIn("garlic-queue wiki get-reader", text)
+            self.assertEqual(w.info()["language"], "")                       # facts still come back
+
+    def test_missing_damaged_and_wrong_files(self):
+        from garlic_queue.wiki import ZimWiki
+        good = make_zim(self.tmp / "good.zim", GERMAN)
+        cases = {
+            "missing": (self.tmp / "gone.zim", "isn't at"),
+            "not a zim": (self.tmp / "photo.zim", "not a .zim file"),
+            "empty": (self.tmp / "empty.zim", "too small"),
+            "cut short": (self.tmp / "half.zim", "past"),
+        }
+        (self.tmp / "photo.zim").write_bytes(os.urandom(5000))
+        (self.tmp / "empty.zim").write_bytes(b"")
+        (self.tmp / "half.zim").write_bytes(good.read_bytes()[:300])
+        for name, (path, expected) in cases.items():
+            w = ZimWiki(str(path))
+            with self.assertRaises(LookupError, msg=name) as caught:
+                w.get("Mond")
+            self.assertIn(expected, str(caught.exception), name)
+            text = w.excerpt_for_model("Mond")
+            self.assertIn("unavailable", text)
+            self.assertNotIn(str(self.tmp), text)                            # the model never sees where it is
+            self.assertEqual(w.suggest("Mo"), [])                            # never an error
+            self.assertEqual(w.language(), "")
+        # Damage inside the content (a corrupt compressed block): an answer without it, never a crash.
+        broken = bytearray(good.read_bytes())
+        start = broken.index(b"\xfd7zXZ")                                   # the xz block
+        broken[start + 40:start + 80] = b"\0" * 40
+        (self.tmp / "broken.zim").write_bytes(bytes(broken))
+        self.assertIn("unavailable", ZimWiki(str(self.tmp / "broken.zim")).excerpt_for_model("Mond"))
+
+    def test_libzim_that_cant_open_falls_back(self):
+        from garlic_queue import wiki
+        zim = make_zim(self.tmp / "w.zim", GERMAN)
+
+        class Refuses:
+            def __init__(self, path):
+                raise RuntimeError("cannot open")
+        with mock.patch.object(wiki, "_import_libzim", return_value=Refuses):
+            self.assertIn("Satellit", wiki.ZimWiki(str(zim)).get("Mond"))
+
+    def test_cli_without_libzim(self):
+        folder = self.tmp / "my wiki ü"
+        folder.mkdir()
+        zim = make_zim(folder / "w.zim", GERMAN, main=("C", "Hauptseite"))
+        cfg = self.tmp / "settings.toml"
+        cfg.write_text('base_url = "http://localhost:8080"\n')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "use", f'"{zim}"']), 0)
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "check"]), 0)
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "get", "Erdmond"]), 0)
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "search", "Mo"]), 0)
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "get", "Sonne"]), 1)
+        text = out.getvalue()
+        self.assertIn("in German", text)
+        self.assertIn("read with built-in reader", text)
+        self.assertIn("einzige natürliche Satellit", text)
+        (folder / "w.zim").rename(folder / "moved.zim")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--config", str(cfg), "wiki", "check"]), 1)
+        self.assertIn("moved or deleted", out.getvalue())
+
+    def test_streamlined_lookups(self):
+        """One request can name several articles and what's needed from each; the matching part comes back even
+        when it's deep in a long article; a typo gets close titles; repeats and re-reads cost nothing."""
+        from garlic_queue import wiki
+        filler = "Astronomers have studied it for centuries and mapped its surface in detail. " * 6
+        moon = ("<h1>Moon</h1><p>The Moon is Earth's only natural satellite. " + filler * 4 + "</p>"
+                + "".join(f"<h2>Part {i}</h2><p>{filler}</p>" for i in range(8))
+                + "<h2>Orbit</h2><p>" + filler + "Its average distance from Earth is 384,399 km.</p>")
+        earth = "<p>Earth is the third planet.</p><h2>Size</h2><p>Earth's mean radius is 6,371 km.</p>"
+        zim = make_zim(self.tmp / "w.zim", [
+            {"ns": "C", "path": "Moon", "title": "Moon", "mime": "text/html", "content": moon.encode()},
+            {"ns": "C", "path": "Earth", "title": "Earth", "mime": "text/html", "content": earth.encode()}])
+        self.assertEqual(wiki.find_lookup("WIKI_LOOKUP: Moon | distance; Earth | radius; Sun; Mars; Venus"),
+                         "Moon | distance; Earth | radius; Sun")                 # at most three at once
+        w = wiki.ZimWiki(str(zim), max_chars=1200)
+        self.assertGreater(wiki.html_to_text(moon).find("384,399"), 1200)      # far past a plain cut
+        helper = wiki.WikiHelper(w, 3)
+        text = helper.run("Moon | distance from Earth; Earth | radius", 2000)
+        self.assertIn("384,399 km", text)
+        self.assertIn("6,371 km", text)
+        self.assertIn("Earth's only natural satellite", text)                  # the opening is kept
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("already given above", helper.run("Earth | radius", 2000))
+        self.assertIn("Close titles: Moon", helper.run("Moom", 2000))
+        # No focus named: the question's words pick the part instead.
+        helper = wiki.WikiHelper(w, 3)
+        helper.question = "How far away is the Moon? What is its distance?"
+        self.assertIn("384,399 km", helper.run("Moon", 1500))
+        # Read once: the cache answers again even if the file can't be opened any more.
+        with mock.patch.object(wiki.ZimWiki, "_open", side_effect=AssertionError("read again")):
+            self.assertIn("384,399", wiki.ZimWiki(str(zim)).get("Moon", "distance"))
+        # The loop gives the helper its room, and the result fits it.
+        sizes = []
+
+        def chat(messages, max_tokens):
+            sizes.append(sum(len(m["content"]) for m in messages) + 64 * len(messages))
+            return ("WIKI_LOOKUP: Moon | distance; Earth | radius" if len(sizes) == 1 else "It's 384,399 km."), 0.0
+        answer, _, uses = wiki.ask_with_wiki(chat, "Moon distance and Earth radius?", wiki.ZimWiki(str(zim)),
+                                             budget_chars=5000)
+        self.assertEqual((answer, uses, len(sizes)), ("It's 384,399 km.", 1, 2))
+        self.assertTrue(all(n <= 5000 for n in sizes), sizes)
+
+    def test_reader_folder_moves_with_the_portable_folder(self):
+        from garlic_queue.wiki import reader_folder
+        with mock.patch.dict(os.environ, {"GARLIC_QUEUE_HOME": str(self.tmp)}):
+            folder = reader_folder()
+        self.assertEqual(folder.parent, self.tmp / "libs")
+        self.assertIn(sys.platform, folder.name)
 
 
 class WikiSetupTests(TempDirCase):
@@ -1747,6 +2083,475 @@ class McpTests(TempDirCase):
         lines = out.stdout.splitlines()
         self.assertEqual(len(lines), 1, out.stdout + out.stderr)
         self.assertEqual(json.loads(lines[0])["result"]["serverInfo"]["name"], "garlic-queue")
+
+
+FAKE_ORACLE_CLIENT = r"""
+import json, os, sys
+args = sys.argv[1:]
+op = args[args.index("--op") + 1]
+operands = json.loads(args[args.index("--operands") + 1])
+if os.environ.get("PS3_API_KEY") != "console-key-0123456789abcdef":
+    print("ps3: HTTP 401 on /exec")
+    sys.exit(1)
+if operands.get("fa") == "0x7ff0000000000000":          # fa=inf: pretend the console went away
+    print("ps3: cannot reach " + args[args.index("--ps3") + 1] + " (timed out)")
+    sys.exit(1)
+print(json.dumps({"target": "ps3", "op": op, "imm": [], "vd": "3f800000" * 4, "vd_f32": ["1", "1", "1", "1"],
+                  "fd": operands.get("fa", "0x0"), "fd_value": "1.5", "rd": "0xffffffffffffffff",
+                  "cr": "0x00000000", "xer": "0x0000000000000000", "fpscr": "0x00004000", "vscr": "0x00010000"},
+                 indent=2))
+"""
+
+
+class ConsoleAskTests(TempDirCase):
+    """The model running instructions on the user's consoles while it answers (console_ask.py, askloop.py)."""
+    KEY = "console-key-0123456789abcdef"
+
+    def oracle(self):
+        """A fake oracle folder: the real instruction table, a client that answers like a console, a saved address
+        and key. Returns its settings."""
+        from garlic_queue import consoles
+        table = config.Settings().oracle_path
+        if not table or not (table / "oracle" / "ops_table.py").is_file():
+            self.skipTest("the bundled console-oracle folder isn't here")
+        folder = self.tmp / "oracle"
+        (folder / "tools").mkdir(parents=True)
+        (folder / "oracle").mkdir()
+        shutil.copy(table / "oracle" / "ops_table.py", folder / "oracle" / "ops_table.py")
+        (folder / "tools" / "oracle_client.py").write_text(FAKE_ORACLE_CLIENT)
+        (folder / "builder_config.json").write_text(json.dumps(
+            {"ps3_ip": "127.0.0.1", "port": "9", "api_key": self.KEY, "x360_ip": "", "x360_key": ""}))
+        consoles._TABLE_MODULES.clear()
+        return config.Settings(oracle_dir=str(folder), data_dir=str(self.tmp / "data"))
+
+    def test_values(self):
+        from garlic_queue import console_ask as ca
+        self.assertEqual(ca.float_bits("1.5"), 0x3FF8000000000000)
+        self.assertEqual(ca.float_bits("-0"), 0x8000000000000000)
+        self.assertEqual(ca.float_bits("0x7ff0000000000001"), 0x7FF0000000000001)
+        self.assertEqual(ca.float_bits("0x7f800001"), 0x7FF0000020000000)       # a signaling NaN stays signaling
+        self.assertEqual(ca.float_bits("0x00000001"), 0x36A0000000000000)       # single denormal, widened exactly
+        self.assertEqual(ca.vector_bits("1, 2, 3, 4"), 0x3F800000400000004040000040800000)
+        self.assertEqual(ca.vector_bits("0x7f800001"), 0x7F800001 * 0x00000001000000010000000100000001)
+        self.assertEqual(ca.vector_bits("00112233445566778899aabbccddeeff"), 0x00112233445566778899AABBCCDDEEFF)
+        self.assertEqual(ca.int_bits("-1"), (1 << 64) - 1)
+        for bad in ("1,2,3", "1e300,0,0,0", "0x123456789", "pear"):
+            with self.assertRaises(ca.RequestError):
+                ca.vector_bits(bad)
+        r = ca.parse_request("`vrlimi128 vd = 0 vb=1,2,3,4 imm=8, 0 on=Xbox 360`".replace("Xbox 360", "xbox360"))
+        self.assertEqual((r["op"], r["imm"], r["on"]), ("vrlimi128", [8, 0], "x360"))
+        for bad in ("", "fadd fq=1", "fadd fa", "fadd fa=1 fa=2", "fadd on=wii", "fadd imm=1,2,3"):
+            with self.assertRaises(ca.RequestError, msg=bad):
+                ca.parse_request(bad)
+        # "xbox" is the Original Xbox (x86, x87 math), never quietly the Xbox 360.
+        for word in ("xbox", "OriginalXbox", "og-xbox", "x87"):
+            with self.assertRaises(ca.RequestError) as caught:
+                ca.parse_request(f"fadd fa=1 fb=2 on={word}")
+            self.assertIn("Original Xbox is x86", str(caught.exception))
+        self.assertIn("Not for Original Xbox", ca.PROMPT_LINE)
+        self.assertEqual(ca.ConsoleHelper.find("Let me check.\n**ORACLE_EXEC:** fadd fa=1"), "fadd fa=1")
+        self.assertIsNone(ca.ConsoleHelper.find("I could use ORACLE_EXEC: here, but no."))
+        self.assertEqual(ca.tidy_error("cannot reach http://192.168.1.60:8080/exec (timed out)"),
+                         "cannot reach the console (timed out)")
+
+    def test_cli_ask_runs_instructions_on_the_console(self):
+        s = self.oracle()
+        replies = iter(["Let me check.\nORACLE_EXEC: fmadds fa=1.5 fc=2 fb=0.25",
+                        "ORACLE_EXEC: fmads fa=1",                     # a typo: told what's close, nothing runs
+                        "ORACLE_EXEC: fadds fa=inf fb=1",              # the console doesn't answer
+                        "The PS3 gives 1.5."])
+        srv = FakeServer(lambda m: next(replies))
+        cfg = self.tmp / "c.toml"
+        cfg.write_text(f"[oracle]\noracle_dir = {json.dumps(s.oracle_dir)}\n")
+        out, err = io.StringIO(), io.StringIO()
+        os.environ["GARLIC_QUEUE_BASE_URL"] = srv.url
+        os.environ["GARLIC_QUEUE_DATA_DIR"] = str(self.tmp / "data")
+        try:
+            with redirect_stdout(out), redirect_stderr(err), mock.patch.dict(os.environ, {"PS3_API_KEY": ""}):
+                rc = cli.main(["--config", str(cfg), "ask", "--consoles", "what does fmadds give?"])
+        finally:
+            os.environ.pop("GARLIC_QUEUE_BASE_URL")
+            os.environ.pop("GARLIC_QUEUE_DATA_DIR")
+            srv.close()
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("The PS3 gives 1.5.", out.getvalue())
+        self.assertIn("(running on the console: fmadds fa=1.5 fc=2 fb=0.25)", err.getvalue())
+        system = srv.requests[0]["messages"][0]["content"]
+        self.assertIn("ORACLE_EXEC", system)
+        self.assertIn("PlayStation 3", system)
+        first, second, third = (r["messages"][-1]["content"] for r in srv.requests[1:4])
+        self.assertIn("fD = 0x3ff8000000000000", first)                   # fa=1.5 reached the console as bits
+        self.assertIn("fD = fA*fC + fB", first)                            # the table's formula, so order is clear
+        self.assertIn("close names: fmadds", second)
+        self.assertIn("couldn't run it", third)
+        everything = json.dumps(srv.requests) + out.getvalue() + err.getvalue()
+        self.assertNotIn(self.KEY, everything)                             # the key never reaches the model
+        self.assertNotIn("127.0.0.1:9", everything)                        # nor the console's address
+        self.assertIn("[console x3]", Tally(self.tmp / "data").rows()[-1]["topic"])
+
+    def test_cli_ask_consoles_needs_a_console(self):
+        cfg = self.tmp / "c.toml"
+        cfg.write_text(f"[oracle]\noracle_dir = {json.dumps(str(self.tmp / 'nowhere'))}\n")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = cli.main(["--config", str(cfg), "ask", "--consoles", "q"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Consoles tab", err.getvalue())
+
+    def test_loop_limits_and_two_helpers(self):
+        from garlic_queue import console_ask as ca
+        from garlic_queue.askloop import ALL_USED, ask_with_helpers
+        from garlic_queue.wiki import WikiHelper
+        s = self.oracle()
+        ran = []
+
+        def runner(settings, command, args, on=None, **kw):
+            ran.append((command, on, args))
+            return 0, json.dumps({"fd": "0x3ff0000000000000", "fd_value": "1"})
+        console = ca.ConsoleHelper(s, rounds=1, runner=runner)
+
+        class FakeWiki:
+            def excerpt_for_model(self, title):
+                return f"WIKI_RESULT for {title!r}: text."
+        calls = []
+
+        def greedy(messages, max_tokens):                 # never stops asking
+            calls.append(list(messages))                  # a copy: the loop keeps adding to the same list
+            return ("ORACLE_EXEC: fadd fa=1 fb=0" if len(calls) <= 2 else "WIKI_LOOKUP: Moon"), 0.0
+        answer, _, uses = ask_with_helpers(greedy, "q", [console, WikiHelper(FakeWiki(), 1)])
+        self.assertEqual(uses, {"ORACLE_EXEC": 1, "WIKI_LOOKUP": 1})
+        self.assertEqual(len(ran), 1)
+        self.assertEqual((ran[0][0], ran[0][1]), ("exec", "ps3"))
+        self.assertIn("WIKI_LOOKUP", calls[0][0]["content"])
+        self.assertIn("ORACLE_EXEC", calls[0][0]["content"])
+        self.assertIn("or use another helper", calls[2][-1]["content"])    # the console runs are used up
+        self.assertEqual(calls[-1][-1]["content"], ALL_USED)
+        self.assertEqual(len(calls), 5)
+        # Not set up: nothing is offered, and the question goes as it is.
+        none = ca.ConsoleHelper(config.Settings(oracle_dir=str(self.tmp / "nowhere")), runner=runner)
+        seen = []
+        ask_with_helpers(lambda m, t: (seen.append(m), ("a", 0.0))[1], "q", [none])
+        self.assertEqual(seen[0], [{"role": "user", "content": "q"}])
+
+    def test_queued_question_uses_the_console(self):
+        s = self.oracle()
+        replies = iter(["ORACLE_EXEC: fadd fa=1.5 fb=0", "It is 1.5."])
+        srv = FakeServer(lambda m: next(replies))
+        try:
+            settings = replace(s, base_url=srv.url, pause_seconds=0, timeout_seconds=10)
+            store = JobStore(settings.data_path)
+            job = store.add("qa", {"prompt": "what is 1.5 + 0?", "consoles": True})
+            with self.assertRaises(ValueError):
+                store.add("qa", {"prompt": "p", "consoles": "yes"})
+            with mock.patch.dict(os.environ, {"PS3_API_KEY": ""}):
+                Runner(settings, Client(settings), log=lambda m: None, sleep=lambda x: None).run(once=True)
+        finally:
+            srv.close()
+        done = store.load(job["id"])
+        self.assertEqual(done["state"]["answer"], "It is 1.5.")
+        self.assertEqual(done["state"]["console_runs"], 1)
+        self.assertIn("fD = 0x3ff8000000000000", srv.requests[1]["messages"][-1]["content"])
+
+
+    def test_helpers_never_outgrow_the_budget(self):
+        """Whatever the helpers return and however long the model's requests are, no request is ever bigger than
+        the budget: results are cut, refusals stop when there's no room, and the loop can always end."""
+        from garlic_queue.askloop import ask_with_helpers
+
+        class Greedy:                                     # a helper with the longest requests and huge results
+            def __init__(self, word, rounds):
+                self.word, self.rounds = word, rounds
+                self.none_left = "No uses are left. Answer the question now."
+
+            def prompt(self):
+                return "p" * 900
+
+            def describe(self):
+                return "d" * 400
+
+            def find(self, answer):
+                return answer[len(self.word) + 2:] if answer.startswith(self.word + ":") else None
+
+            def line(self, request):
+                return f"{self.word}: {request}"
+
+            def label(self, request):
+                return request
+
+            def run(self, request):
+                return "r" * 30_000
+        for budget in range(1500, 14_000, 250):
+            for question in ("q?", "Q" * 3000):
+                sizes, n = [], [0]
+
+                def chat(messages, max_tokens):
+                    sizes.append(sum(len(m["content"]) for m in messages) + 64 * len(messages))
+                    n[0] += 1
+                    word = "WIKI_LOOKUP" if n[0] % 3 else "ORACLE_EXEC"
+                    return f"{word}: " + "t" * 600, 0.0          # longer than any request line that's kept
+                ask_with_helpers(chat, question, [Greedy("WIKI_LOOKUP", 3), Greedy("ORACLE_EXEC", 2)],
+                                 budget_chars=budget)
+                plain = len(question) + 64                        # asked without helpers: only the question
+                self.assertTrue(all(size <= max(budget, plain) for size in sizes), (budget, len(question), sizes))
+                self.assertLessEqual(len(sizes), 3 + 2 + 2 + 1)
+
+    def test_wiki_and_consoles_fit_a_small_model(self):
+        """A queued question with both helpers on a 4096-token model: big wiki articles and console runs are cut
+        to fit, nothing is ever too large for the server, and the answer still comes back."""
+        from garlic_queue.client import estimate_tokens
+        s = self.oracle()
+        zim = self.tmp / "encyclopedia.zim"
+        zim.write_bytes(b"not read: the wiki is faked below")
+
+        class BigWiki:
+            def __init__(self, path, max_chars):
+                self.max_chars = max_chars
+
+            def excerpt_for_model(self, title, focus="", limit=None, fallback_focus=""):
+                return f"WIKI_RESULT for {title!r}:\n\n" + "Long article text. " * 2000
+
+        script = iter(["WIKI_LOOKUP: Floating-point arithmetic", "ORACLE_EXEC: fadd fa=1.5 fb=0",
+                       "WIKI_LOOKUP: IEEE 754", "ORACLE_EXEC: fmuls fa=3 fc=0.5", "WIKI_LOOKUP: Rounding",
+                       "ORACLE_EXEC: fdivs fa=1 fb=3", "It is 1.5."])
+        # The model keeps asking until it is told to answer now.
+        srv = FakeServer(lambda m: "It is 1.5." if "Answer the question now" in m[-1]["content"]
+                         else next(script, "It is 1.5."), n_ctx=4096)
+        try:
+            settings = replace(s, base_url=srv.url, pause_seconds=0, timeout_seconds=10, wiki_zim=str(zim),
+                               wiki_max_chars=100_000)
+            store = JobStore(settings.data_path)
+            job = store.add("qa", {"prompt": "What is 1.5 + 0 in single precision? " + "Context. " * 300,
+                                   "wiki": True, "consoles": True})
+            with mock.patch.dict(os.environ, {"PS3_API_KEY": ""}), \
+                    mock.patch("garlic_queue.tasks.qa.ZimWiki", BigWiki):
+                Runner(settings, Client(settings), log=lambda m: None, sleep=lambda x: None).run(once=True)
+            budget = Client(settings).prompt_budget()
+        finally:
+            srv.close()
+        done = store.load(job["id"])
+        self.assertEqual(done["status"], "done", done.get("error"))
+        self.assertEqual(done["state"]["answer"], "It is 1.5.")
+        self.assertGreaterEqual(done["state"]["wiki_lookups"], 1)
+        from garlic_queue.tasks.qa import QATask
+        self.assertIn("Wiki lookups while answering", QATask().report(done["state"]))
+        print(f"\n  4096-token model: {len(srv.requests)} requests, largest "
+              f"{max(len(''.join(m['content'] for m in r['messages'])) for r in srv.requests)} characters, "
+              f"budget {budget} tokens, lookups {done['state']['wiki_lookups']}, "
+              f"console runs {done['state'].get('console_runs')}", file=sys.stderr)
+        for request in srv.requests:
+            messages = request["messages"]
+            tokens = estimate_tokens("".join(m["content"] for m in messages), settings.chars_per_token) + \
+                8 * len(messages)
+            self.assertLessEqual(tokens, budget)
+        self.assertTrue(any("[cut to fit" in m["content"] for r in srv.requests for m in r["messages"]))
+
+
+class LocalToolsTests(TempDirCase):
+    """x87_eval, mem32_to_64 and vmx128_eval (localtools.py) and their MCP tools."""
+
+    def test_extended_conversion(self):
+        from garlic_queue.localtools import f64_to_x80, x87_input
+        self.assertEqual(f64_to_x80(0x3FF0000000000000), (0x3FFF, 0x8000000000000000))
+        self.assertEqual(f64_to_x80(0x3FEFFFFFFFFFFFFF), (0x3FFE, 0xFFFFFFFFFFFFF800))
+        self.assertEqual(f64_to_x80(0x8000000000000000), (0x8000, 0))
+        self.assertEqual(f64_to_x80(0x0000000000000001), (16383 - 1074, 1 << 63))     # smallest denormal
+        self.assertEqual(f64_to_x80(0x7FF0000000000001), (0x7FFF, (1 << 63) | (1 << 11)))  # signaling NaN kept
+        self.assertEqual(x87_input("0x3fff8000000000000000"), (0x3FFF, 1 << 63))       # 80-bit as it is
+        self.assertEqual(x87_input("0x3f800000"), (0x3FFF, 1 << 63))                   # a single's bits
+        from garlic_queue.localtools import x87_operand
+        self.assertEqual(x87_operand("0x3f800000"), (32, "3f800000"))                   # flds, like a game
+        self.assertEqual(x87_operand("0x3ff0000000000000"), (64, "3ff0000000000000"))   # fldl
+        self.assertEqual(x87_operand("0x3fff8000000000000000"), (80, "3fff8000000000000000"))
+        self.assertEqual(x87_operand("1.5"), (64, "3ff8000000000000"))                  # a decimal is a double
+
+    def test_addresses_and_structs(self):
+        from garlic_queue.localtools import compare_structs, translate_address
+        self.assertEqual(translate_address("0xFFFFFFF0", 0x20, "0x100000000", "0x1FFFFFFF"),
+                         {"wrapped_guest32": "0x00000010", "masked_guest32": "0x00000010",
+                          "host64": "0x0000000100000010"})
+        self.assertEqual(translate_address(0x80001234, -0x1234, 0, 0x1FFFFFFF)["masked_guest32"], "0x00000000")
+        table = compare_structs([["id", "u32"], ["next", "ptr"], ["x", "f32"]])
+        self.assertIn("size: 12 (align 4) on 32-bit, 24 (align 8) on 64-bit; 2 fields moved", table)
+        self.assertRegex(table, r"next\s+ptr\s+4\s+8\s+\+4 size 4->8")
+        packed = compare_structs("a:u8, p:ptr, d:f64, name:u8[16]", pack=4)
+        self.assertIn("size: 32 (align 4) on 32-bit, 36 (align 4) on 64-bit", packed)
+        for bad in ([["x", "long"]], "x", [], [["x", "u8"]] * 201):
+            with self.assertRaises(ValueError):
+                compare_structs(bad)
+        with self.assertRaises(ValueError):
+            compare_structs([["x", "u8"]], pack=3)
+
+    def test_vmx128_model(self):
+        from garlic_queue.localtools import vmx128_eval
+        self.assertEqual(vmx128_eval("vmsum3fp", "1,2,3,4", "5,6,7,8")["f32"], ["38"] * 4)
+        self.assertEqual(vmx128_eval("vmsum4fp128", "1,2,3,4", "5,6,7,8")["f32"], ["70"] * 4)
+        self.assertEqual(vmx128_eval("vmsum4fp", "1e30,1e30,0,0", "1e30,1e30,0,0")["hex"], ["0x7f800000"] * 4)
+        self.assertEqual(vmx128_eval("vmsum3fp", "inf,0,0,0", "0,0,0,0")["hex"], ["0x7fc00000"] * 4)
+        self.assertEqual(vmx128_eval("vmsum3fp", "1e-40,0,0,0", "1e30,0,0,0")["f32"], ["0"] * 4)  # denormal in: 0
+        words = "0x10,0x11,0x12,0x13"
+        self.assertEqual(vmx128_eval("vpermwi128", words, imm=0x1B)["hex"],
+                         ["0x00000010", "0x00000011", "0x00000012", "0x00000013"])        # x = bits 7-6
+        self.assertEqual(vmx128_eval("vpermwi128", words, imm=0xE4)["hex"],
+                         ["0x00000013", "0x00000012", "0x00000011", "0x00000010"])        # reversed
+        self.assertEqual(vmx128_eval("vrlimi128", "0,0,0,0", words, imm=[9, 1])["hex"],
+                         ["0x00000011", "0x00000000", "0x00000000", "0x00000010"])        # x = 8, rotate left 1
+        self.assertEqual(vmx128_eval("vrlimi128", "0,0,0,0", words, imm=9 * 16 + 1)["hex"][3], "0x00000010")
+        self.assertEqual(vmx128_eval("vpkd3d_d3dcolor", "0x404000FF,0x40400080,0x40400040,0x40400000")["packed"],
+                         "0x00ff8040")                                                    # lanes R, G, B, A
+        self.assertEqual(vmx128_eval("vpkd3d_d3dcolor", "0x40400155,0x403FFFFF,0x4040007F,0x7fc00000")["packed"],
+                         "0x00ff007f")                                                    # clamped; NaN is 0
+        self.assertEqual(vmx128_eval("vupkd3d_d3dcolor", "0x00FF8040")["hex"],
+                         ["0x3f8000ff", "0x3f800080", "0x3f800040", "0x3f800000"])        # 1.0-biased
+        self.assertIn("not hardware", vmx128_eval("vmsum3fp", "1", "1")["model"])
+        for args in (("vaddfp", "1"), ("vpermwi128", "1", "", 256), ("vrlimi128", "1", "1", [16, 0]),
+                     ("vmsum3fp", "1"), ("vmsum3fp", "1,2", "1")):
+            with self.assertRaises(ValueError, msg=args):
+                vmx128_eval(*args)
+
+    def test_x87_on_this_pc(self):
+        from garlic_queue import localtools
+        if not localtools.x87_supported() or not localtools._compiler():
+            self.skipTest("needs an x86 PC with gcc or clang")
+        s = config.Settings(data_dir=str(self.tmp))
+        xbox = localtools.x87_eval(s, "div", "0x3ff0000000000000", "0x3fefffffffffffff", "0x027F")
+        linux = localtools.x87_eval(s, "div", "0x3ff0000000000000", "0x3fefffffffffffff", "0x037F")
+        self.assertEqual((xbox["hex"], linux["hex"]), ("0x3ff0000000000001", "0x3ff0000000000000"))
+        self.assertEqual(localtools.x87_eval(s, "sub", "1", "3")["result"], "-2.0")      # operand order
+        self.assertEqual(localtools.x87_eval(s, "fistp", "2.5")["result"], "2")          # ties to even
+        self.assertEqual(localtools.x87_eval(s, "fistp", "3e10")["hex"], "0x80000000")   # integer indefinite
+        self.assertIn("invalid", localtools.x87_eval(s, "fistp", "3e10")["flags"])
+        self.assertEqual(localtools.x87_eval(s, "fstps", "0.1")["hex"], "0x3dcccccd")
+        self.assertIn("exception mask", localtools.x87_eval(s, "add", "1", "1", "0x0200")["cw_note"])
+        # Inputs are loaded at their own width, as a game loads them: a denormal float or double signals on the load.
+        self.assertEqual(localtools.x87_eval(s, "add", "0x00000001", "0")["flags"], "denormal")
+        self.assertEqual(localtools.x87_eval(s, "mul", "0x0000000000000001", "1")["flags"], "denormal")
+        self.assertIn("invalid", localtools.x87_eval(s, "add", "0x7f800001", "1")["flags"])          # sNaN float
+        self.assertEqual(localtools.x87_eval(s, "div", "1", "3", "0x007F")["hex"], "0x3fd5555560000000")  # 24-bit
+        self.assertEqual(localtools.x87_eval(s, "fistp", "-2.7", "0", "0x0E7F")["result"], "-2")   # chop: (int)
+        self.assertIn("Pentium III", localtools.x87_eval(s, "sin", "1")["note"])          # whose answer it is
+        with self.assertRaises(ValueError):
+            localtools.x87_eval(s, "add", "1", "1", "0x017F")                            # reserved precision
+        self.assertEqual(len(list((self.tmp / "native").iterdir())), 1)                  # built once, no leftovers
+        with self.assertRaises(ValueError):
+            localtools.x87_eval(s, "fmadd", "1")
+        with self.assertRaises(ValueError):
+            localtools.x87_eval(s, "add", "1", "2", "0x10000")
+
+    def test_mcp_tools(self):
+        from garlic_queue.mcp_server import McpServer
+        server = McpServer(config.Settings(data_dir=str(self.tmp)), run_queue=False, log=lambda m: None)
+        names = {t["name"] for t in server.tools()}
+        self.assertTrue({"mem32_to_64", "vmx128_eval"} <= names)
+        reply = server.call_tool("mem32_to_64", {"mode": "addr", "guest_addr": "0x80000010", "mask": "0x1FFFFFFF"})
+        self.assertEqual(json.loads(reply["content"][0]["text"])["masked_guest32"], "0x00000010")
+        reply = server.call_tool("vmx128_eval", {"op": "vupkd3d_d3dcolor", "a": "0xff000000"})
+        self.assertEqual(json.loads(reply["content"][0]["text"])["hex"][3], "0x3f8000ff")
+        self.assertTrue(server.call_tool("mem32_to_64", {"mode": "nope"})["isError"])
+        self.assertTrue(server.call_tool("vmx128_eval", {"op": "vmsum3fp", "a": "pear", "b": "1"})["isError"])
+
+    def test_modules_reach_agents_and_queue(self):
+        """The built-in modules' tools are listed for agents whatever the profile, run, and the question tools offer
+        the modules option; a queued question takes "modules": true."""
+        from garlic_queue.mcp_server import McpServer
+        from garlic_queue.tasks import qa
+        s = config.validate(config.Settings(data_dir=str(self.tmp), tool_profile="none"))
+        server = McpServer(s, run_queue=False, log=lambda m: None)
+        listed = {t["name"]: t for t in server.tools()}
+        self.assertTrue({"calc", "logic"} <= set(listed))
+        self.assertIn("modules", listed["ask_model"]["inputSchema"]["properties"])
+        reply = server.call_tool("calc", {"expression": "0.1 + 0.2"})
+        self.assertFalse(reply["isError"], reply)
+        self.assertIn("3/10", reply["content"][0]["text"])
+        self.assertTrue(server.call_tool("calc", {"expression": "2**10**10"})["isError"])
+        self.assertTrue(qa.QATask().start({"prompt": "What is 6 * 7?", "modules": True})["modules"])
+        with self.assertRaises(ValueError):
+            qa.QATask().start({"prompt": "?", "modules": "yes"})
+
+    def test_console_use_counts(self):
+        """What each kind of oracle call adds to a console's counts (the client's own op choice and defaults)."""
+        from types import SimpleNamespace
+        from garlic_queue import console_use as cu
+        ops = [SimpleNamespace(name=n, imm=i) for n, i in (("fres", ()), ("fadds", ()), ("vrlimi128", (1, 2)),
+                                                             ("vrlimi128", (3, 0)))]
+        table = SimpleNamespace(table=lambda which: ops if which == "x360" else ops[:2])
+        both = ["--ps3", "http://a", "--x360", "http://b"]
+        self.assertEqual(cu.work_of("exec", ["--ps3", "u", "--op", "fres"], table), {"ps3": (1, 0)})
+        self.assertEqual(cu.work_of("record", ["--x360", "u", "--op", "v*", "--cases", "50"], table),
+                         {"x360": (100, 0)})
+        self.assertEqual(cu.work_of("record", ["--x360", "u", "--op", "v*", "--imm", "1,2"], table),
+                         {"x360": (200, 0)})                                  # default 200 cases, one op
+        self.assertEqual(cu.work_of("compare", both + ["--op", "f*", "--cases", "10"], table),
+                         {"ps3": (20, 0), "x360": (20, 0)})                   # the PS3's table when mixed
+        self.assertEqual(cu.work_of("compare-all", both, table), {"ps3": (400, 0), "x360": (400, 0)})
+        self.assertEqual(cu.work_of("sweep", ["--x360", "u", "--op", "fres", "--count", "0x100"], table),
+                         {"x360": (0, 256)})
+        self.assertEqual(cu.work_of("selftest", both, table), {"ps3": (0, 0), "x360": (0, 0)})
+        self.assertEqual(cu.work_of("record", ["--ps3", "u", "--op", "f*"], None), {"ps3": (200, 0)})  # no table
+        cu.record(self.tmp, "sweep", ["--ps3", "u", "--count", "1000", "--op", "fres"], ok=True, table=table,
+                  today="2026-12-08")
+        cu.record(self.tmp, "exec", ["--ps3", "u"], ok=False, today="2026-12-09")
+        cu.record(self.tmp, "rust", ["--in", "a"], ok=True)                   # no console: not counted
+        self.assertEqual(cu.load(self.tmp)["ps3"], {"calls": 2, "failed_calls": 1, "instructions": 0,
+                                                    "sweep_cases": 1000, "first_used": "2026-12-08",
+                                                    "last_used": "2026-12-09"})
+        self.assertEqual(cu.short(self.tmp, "ps3"), "2 calls")
+        self.assertEqual(cu.short(self.tmp, "x360"), "")
+        self.assertIn("not used through garlic-queue yet", cu.summary(self.tmp, "x360"))
+        (self.tmp / cu.FILE).write_text("{not json", encoding="utf-8")
+        self.assertEqual(cu.load(self.tmp)["ps3"]["calls"], 0)                # damaged file: starts again
+        cu.record(self.tmp, "exec", ["--ps3", "u"], ok=True)
+        self.assertEqual(cu.load(self.tmp)["ps3"]["instructions"], 1)
+
+    def test_tool_profiles(self):
+        """tool_profile lists only the helper tools for the consoles it names; the question tools always stay."""
+        from garlic_queue.mcp_server import McpServer
+
+        def names(profile):
+            s = config.validate(config.Settings(data_dir=str(self.tmp), tool_profile=profile))
+            server = McpServer(s, run_queue=False, log=lambda m: None)
+            listed = server.tools()
+            self.assertFalse(any("targets" in t for t in listed))          # our own key never reaches the agent
+            return server, {t["name"] for t in listed}
+
+        server, everything = names("all")
+        self.assertTrue({"ask_model", "mem32_to_64", "vmx128_eval"} <= everything)
+        _, x360 = names("x360")
+        self.assertIn("vmx128_eval", x360)
+        self.assertNotIn("x87_eval", x360)
+        _, xbox = names(" Xbox ")
+        self.assertTrue({"ask_model", "mem32_to_64"} <= xbox)
+        self.assertNotIn("vmx128_eval", xbox)
+        server, nothing = names("none")
+        self.assertIn("ask_model", nothing)
+        self.assertNotIn("mem32_to_64", nothing)
+        self.assertTrue(server.call_tool("mem32_to_64", {"mode": "addr", "guest_addr": "1"})["isError"])  # unlisted
+        self.assertEqual(config.profile_targets("x360, ps3"), {"x360", "ps3"})
+        with self.assertRaises(ValueError) as caught:
+            config.validate(config.Settings(tool_profile="xbox,wii"))
+        self.assertIn("wii", str(caught.exception))
+
+    def test_original_xbox_profile_gets_original_xbox_answers(self):
+        """With tool_profile = xbox, nothing PowerPC-specific answers an Original Xbox question: no PS3/360 consoles,
+        and the shared helpers default to little-endian x86."""
+        from garlic_queue.mcp_server import McpServer
+
+        def server(profile):
+            s = config.validate(config.Settings(data_dir=str(self.tmp), tool_profile=profile))
+            return McpServer(s, run_queue=False, log=lambda m: None)
+
+        xbox, everything = server("xbox"), server("all")
+        reply = xbox.call_tool("ask_model", {"question": "1/3 on the x87?", "consoles": True})
+        self.assertTrue(reply["isError"])
+        self.assertIn("x87_eval", reply["content"][0]["text"])
+        self.assertTrue(xbox.call_tool("add_question", {"question": "q", "consoles": True})["isError"])
+        table = {"mode": "jumptable", "bytes": "10000100 20000100"}
+        little = json.loads(xbox.call_tool("compiler_idiom", table)["content"][0]["text"])
+        self.assertEqual([t["target"] for t in little["targets"]], ["0x00010010", "0x00010020"])
+        big = json.loads(everything.call_tool("compiler_idiom", table)["content"][0]["text"])
+        self.assertIn("pass endian=little", big["bytes_read_as"])                       # says what it assumed
+        div = json.loads(xbox.call_tool("compiler_idiom", {"mode": "magic_div", "divisor": "10"})["content"][0]["text"])
+        self.assertIn("mul", json.dumps(div).lower())                                    # x86 sequence, not mulhwu
+        self.assertNotIn("mulhw", json.dumps(div))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ stay out of your shell history), the PS3_API_KEY / X360_API_KEY variables.
   compare-all  selftest both, then compare every op the two consoles share
   sweep        millions of console-generated cases per request, compared by hash
                (one console: hashes and speed; two: PS3 vs 360, narrowed down to the
-               exact differing inputs)
+               exact differing inputs); --masks hashes only some output bits
+  replay       run a sweep's cases one by one (/exec-bin) and write them like record does,
+               so your own model can check exactly the cases a sweep covered
   rust         turn a record file into a Rust test table
   c            turn a record file into a C/C++ header
   verify       check your own emulator / recompiler / decompiler model against a record file
@@ -33,6 +35,8 @@ Examples:
   python3 tools/oracle_client.py rust --in rsqrte.jsonl --out vmx128_cases.rs
   python3 tools/oracle_client.py sweep --x360 http://192.168.1.60:8080 --op vrsqrtefp128 --mode counter --field vb --count 1073741824
   python3 tools/oracle_client.py sweep --ps3 http://192.168.1.50:8080 --x360 http://192.168.1.60:8080 --op 'f*' --count 1000000
+  python3 tools/oracle_client.py sweep --ps3 http://192.168.1.50:8080 --op fadd --masks fpscr=0 --hashes-out h.jsonl
+  python3 tools/oracle_client.py replay --ps3 http://192.168.1.50:8080 --op fadd --seed 1 --start 65536 --count 256 --out c.jsonl
 """
 from __future__ import annotations
 
@@ -60,6 +64,9 @@ import sweep as S  # noqa: E402
 # 160-byte record, see oracle/oracle_common.h
 REC = struct.Struct(">IIIIQ4Q4QII64s")
 assert REC.size == 160
+# POST /exec-mem (Xbox 360 memory entries): a 160-byte record, then the 256-byte scratch buffer before / after.
+SCRATCH = 256
+MEM_MAX_BATCH = 150
 OUT_KEYS = ("cr", "fpscr", "vscr", "xer", "rd", "ra", "rb", "rc", "fd", "fa", "fb", "fc", "vd", "va", "vb", "vc")
 
 
@@ -125,9 +132,14 @@ class Oracle:
         return json.loads(self._req("POST", "/exec", json.dumps(payload).encode()))
 
     def sweep(self, op: T.Op, mode: str, seed: int, start: int, count: int, field: str | None,
-              base: dict) -> tuple[int, int]:
-        """Run `count` console-generated cases; returns (hash, milliseconds on the console)."""
+              base: dict, masks: dict | None = None) -> tuple[int, int]:
+        """Run `count` console-generated cases; returns (hash, milliseconds on the console). `masks` (from
+        sweep.full_masks) hashes only those output bits; a console program that doesn't know masks is refused,
+        since its hash would cover every bit."""
         body = {"op": op.name, "imm": list(op.imm), "mode": mode, "seed": hex(seed), "start": start, "count": count}
+        if masks:
+            for k in S.MASK_KEYS:
+                body[f"mask_{k}"] = f"0x{masks[k]:016x}"
         if field:
             body["field"] = field
         for k in S.VKEYS:
@@ -137,10 +149,20 @@ class Oracle:
         for k in ("fpscr", "vscr", "xer", "cr"):
             body[k] = hex(base[k])
         reply = json.loads(self._req("POST", "/sweep", json.dumps(body).encode(), timeout=180))
+        if masks:
+            echo = reply.get("masks") if reply.get("masked") is True else None
+            if not isinstance(echo, dict) or any(int(str(echo.get(k, "-1")), 0) != masks[k] for k in S.MASK_KEYS):
+                raise SystemExit(f"{self.name}: its program doesn't apply sweep masks (it's older than this PC's "
+                                 f"copy, or reached over Bluetooth). Rebuild and reinstall it, or sweep without "
+                                 f"--masks.")
         return int(reply["hash"], 16), int(reply.get("ms", 0))
 
     def run(self, cases: list[dict]) -> list[dict]:
-        """cases: dicts with 'key' (op key) and operand fields (ints). Returns output dicts."""
+        """cases: dicts with 'key' (op key) and operand fields (ints). Returns output dicts.
+        Memory entries (360) go through /exec-mem: 'mem' is the scratch buffer as a 256-byte big-endian int, 'rb'
+        the offset into it, 'memflags' 1 to allow an unaligned integer access."""
+        if cases and self.ops[self.index[cases[0]["key"]]].cls & T.MEM:
+            return self.run_mem(cases)
         out: list[dict] = []
         for start in range(0, len(cases), 400):
             chunk = cases[start:start + 400]
@@ -152,12 +174,28 @@ class Oracle:
                 out.append(unpack(reply[k * 160:(k + 1) * 160]))
         return out
 
+    def run_mem(self, cases: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        size = REC.size + SCRATCH
+        for start in range(0, len(cases), MEM_MAX_BATCH):
+            chunk = cases[start:start + MEM_MAX_BATCH]
+            body = b"".join(pack(self.index[c["key"]], c) + c.get("mem", 0).to_bytes(SCRATCH, "big") for c in chunk)
+            reply = self._req("POST", "/exec-mem", body, "application/octet-stream", timeout=60)
+            if len(reply) != len(body):
+                raise SystemExit(f"{self.name}: short reply ({len(reply)} of {len(body)} bytes)")
+            for k in range(len(chunk)):
+                rec = reply[k * size:(k + 1) * size]
+                d = unpack(rec[:REC.size])
+                d["mem"] = int.from_bytes(rec[REC.size:], "big")
+                out.append(d)
+        return out
+
 
 def pack(index: int, c: dict) -> bytes:
     vec = b"".join(c.get(k, 0).to_bytes(16, "big") for k in ("vd", "va", "vb", "vc"))
     return REC.pack(index, c.get("cr", 0), c.get("fpscr", 0), c.get("vscr", 0x00010000), c.get("xer", 0),
                     c.get("rd", 0), c.get("ra", 0), c.get("rb", 0), c.get("rc", 0),
-                    c.get("fd", 0), c.get("fa", 0), c.get("fb", 0), c.get("fc", 0), 0, 0, vec)
+                    c.get("fd", 0), c.get("fa", 0), c.get("fb", 0), c.get("fc", 0), 0, c.get("memflags", 0), vec)
 
 
 def unpack(rec: bytes) -> dict:
@@ -165,7 +203,7 @@ def unpack(rec: bytes) -> dict:
     if f[0] != 0:
         raise SystemExit("console refused an op index (table mismatch?)")
     d = {"cr": f[1], "fpscr": f[2], "vscr": f[3], "xer": f[4], "rd": f[5], "ra": f[6], "rb": f[7], "rc": f[8],
-         "fd": f[9], "fa": f[10], "fb": f[11], "fc": f[12], "word": f[13]}
+         "fd": f[9], "fa": f[10], "fb": f[11], "fc": f[12], "word": f[13], "memcrc": f[14]}
     v = f[15]
     for i, k in enumerate(("vd", "va", "vb", "vc")):
         d[k] = int.from_bytes(v[i * 16:(i + 1) * 16], "big")
@@ -242,6 +280,20 @@ def make_cases(op: T.Op, n: int, rng: random.Random, fpscr: int, vscr: int) -> l
         if op.cls & T.GPR:
             for k in ("rd", "ra", "rb", "rc"):
                 c[k] = rand_int(rng)
+        if op.cls & T.MEM:
+            # A random buffer (with edge values: the float and integer edge tables' bytes appear often), a random
+            # offset, every other one aligned. Unaligned integer accesses only with ORACLE_UNALIGNED=1: whether the
+            # 360 takes an alignment exception for them is what that run finds out (see the test plan).
+            mem = bytearray(rng.getrandbits(8) for _ in range(SCRATCH))
+            for _ in range(8):
+                v = rng.choice(F32_EDGE).to_bytes(4, "big") if rng.random() < 0.5 else rng.choice(F64_EDGE).to_bytes(8, "big")
+                at = rng.randrange(0, SCRATCH - len(v) + 1, len(v))
+                mem[at:at + len(v)] = v
+            c["mem"] = int.from_bytes(mem, "big")
+            off = rng.randrange(SCRATCH)
+            c["rb"] = off & ~15 if rng.random() < 0.5 else off
+            c["ra"] = 0
+            c["memflags"] = 1 if os.environ.get("ORACLE_UNALIGNED") == "1" else 0
         cases.append(c)
     return cases
 
@@ -256,6 +308,8 @@ def relevant(op: T.Op) -> tuple[str, ...]:
         keys += ["rd", "xer"]
     if op.cls & T.CR:
         keys += ["cr"]
+    if op.cls & T.MEM:
+        keys += ["mem", "rb"]
     return tuple(keys)
 
 
@@ -341,7 +395,8 @@ def selftest(o: Oracle) -> int:
 # ------------------------------------------------------------------ record / compare
 
 def hexs(k: str, v: int) -> str:
-    width = {"vd": 32, "va": 32, "vb": 32, "vc": 32, "cr": 8, "fpscr": 8, "vscr": 8, "word": 8}.get(k, 16)
+    width = {"vd": 32, "va": 32, "vb": 32, "vc": 32, "cr": 8, "fpscr": 8, "vscr": 8, "word": 8,
+             "mem": SCRATCH * 2, "memcrc": 8, "memflags": 8}.get(k, 16)
     return f"0x{v:0{width}x}"
 
 
@@ -395,10 +450,35 @@ def compare(a: Oracle, b: Oracle, ops: list[T.Op], n: int, seed: int, fpscr: int
 
 # ------------------------------------------------------------------ sweep
 
-def _sweep_all(consoles: list[Oracle], op: T.Op, mode, seed, start, count, field, base) -> list[tuple[int, int]]:
+def _sweep_all(consoles: list[Oracle], op: T.Op, mode, seed, start, count, field, base,
+               masks: dict | None = None) -> list[tuple[int, int]]:
     with cf.ThreadPoolExecutor(len(consoles)) as pool:
-        futs = [pool.submit(o.sweep, op, mode, seed, start, count, field, base) for o in consoles]
+        futs = [pool.submit(o.sweep, op, mode, seed, start, count, field, base, masks) for o in consoles]
         return [f.result() for f in futs]
+
+
+def parse_masks(text: str | None) -> dict | None:
+    """--masks fpscr=0,cr=0xe0000000 -> every mask (missing ones all ones), or None when not given."""
+    if not text:
+        return None
+    pairs = {}
+    for part in text.split(","):
+        k, sep, v = part.partition("=")
+        if not sep:
+            raise SystemExit(f"--masks: {part!r} isn't NAME=VALUE (names: {', '.join(S.MASK_KEYS)})")
+        pairs[k.strip()] = v.strip()
+    try:
+        return S.full_masks(pairs)
+    except ValueError as e:
+        raise SystemExit(f"--masks: {e}")
+
+
+def _masked(k: str, v: int, masks: dict | None) -> int:
+    if not masks or k not in masks:
+        return v
+    if k == "vd":
+        return (((v >> 64) & masks["vd"]) << 64) | (v & S.M64 & masks["vd"])
+    return v & masks[k]
 
 
 def _replay(consoles: list[Oracle], op: T.Op, mode, seed, start, count, field, base) -> tuple[list[dict], list[list[dict]]]:
@@ -408,12 +488,13 @@ def _replay(consoles: list[Oracle], op: T.Op, mode, seed, start, count, field, b
     return cases, outs
 
 
-def _consistency(o: Oracle, op: T.Op, mode, seed, start, field, base, n: int = 256) -> str | None:
+def _consistency(o: Oracle, op: T.Op, mode, seed, start, field, base, n: int = 256,
+                 masks: dict | None = None) -> str | None:
     """Replay n cases through /exec-bin and check the console's sweep hash matches oracle/sweep.py.
     This proves, on the real hardware and compiler, that the console generates the same inputs."""
-    want, _ = o.sweep(op, mode, seed, start, n, field, base)
+    want, _ = o.sweep(op, mode, seed, start, n, field, base, masks)
     _, outs = _replay([o], op, mode, seed, start, n, field, base)
-    got = S.sweep_hash(op, outs[0])
+    got = S.sweep_hash(op, outs[0], masks)
     if got != want:
         return (f"{o.name}: the console's sweep of {op.key} hashes to 0x{want:016x}, but replaying the same cases "
                 f"gives 0x{got:016x}. Its sweep generator disagrees with oracle/sweep.py; don't trust sweep results "
@@ -421,14 +502,15 @@ def _consistency(o: Oracle, op: T.Op, mode, seed, start, field, base, n: int = 2
     return None
 
 
-def _bisect(consoles, op, mode, seed, start, count, field, base, found: list, limit: int) -> None:
+def _bisect(consoles, op, mode, seed, start, count, field, base, found: list, limit: int,
+            masks: dict | None = None) -> None:
     """Narrow a range whose hashes differ down to single cases."""
     if len(found) >= limit:
         return
     if count <= 256:
         cases, outs = _replay(consoles, op, mode, seed, start, count, field, base)
         for i, c in enumerate(cases):
-            keys = [k for k in relevant(op) if len({o[i][k] for o in outs}) > 1]
+            keys = [k for k in relevant(op) if len({_masked(k, o[i][k], masks) for o in outs}) > 1]
             if keys:
                 found.append((start + i, c, [o[i] for o in outs], keys))
                 if len(found) >= limit:
@@ -436,13 +518,14 @@ def _bisect(consoles, op, mode, seed, start, count, field, base, found: list, li
         return
     half = count // 2
     for s0, n in ((start, half), (start + half, count - half)):
-        hashes = _sweep_all(consoles, op, mode, seed, s0, n, field, base)
+        hashes = _sweep_all(consoles, op, mode, seed, s0, n, field, base, masks)
         if len({h for h, _ in hashes}) > 1:
-            _bisect(consoles, op, mode, seed, s0, n, field, base, found, limit)
+            _bisect(consoles, op, mode, seed, s0, n, field, base, found, limit, masks)
 
 
 def sweep(consoles: list[Oracle], ops: list[T.Op], mode: str, field: str | None, total: int, seed: int,
-          base_in: dict, start: int = 0, show: int = 5, hashes_out: Path | None = None) -> int:
+          base_in: dict, start: int = 0, show: int = 5, hashes_out: Path | None = None,
+          masks: dict | None = None) -> int:
     for o in consoles:
         o.check_table()
     base = S.base_state(base_in)
@@ -451,7 +534,11 @@ def sweep(consoles: list[Oracle], ops: list[T.Op], mode: str, field: str | None,
     for op in ops:
         if op.x360_only and any(o.target != "x360" for o in consoles):
             continue
-        problems = [p for p in (_consistency(o, op, mode, seed, start, field, base) for o in consoles) if p]
+        if op.cls & T.MEM:  # the console refuses to sweep memory entries; record or compare them instead
+            print(f"  [skip] {op.key}: memory instructions don't sweep (use record or compare)")
+            continue
+        problems = [p for p in (_consistency(o, op, mode, seed, start, field, base, masks=masks) for o in consoles)
+                    if p]
         if problems:
             print(f"  [ERROR] {op.key}: " + "\n          ".join(problems))
             differing += 1
@@ -462,15 +549,19 @@ def sweep(consoles: list[Oracle], ops: list[T.Op], mode: str, field: str | None,
         while done < total:
             n = min(chunk, total - done)
             t0 = time.monotonic()
-            res = _sweep_all(consoles, op, mode, seed, start + done, n, field, base)
+            res = _sweep_all(consoles, op, mode, seed, start + done, n, field, base, masks)
             wall = time.monotonic() - t0
             for o, (h, ms) in zip(consoles, res):
                 secs[o.name] += ms / 1000.0
-                log.append({"target": o.target, "console": o.name, "model": o.model, "op": op.name, "imm": list(op.imm), "mode": mode, "field": field,
-                            "seed": hex(seed), "start": start + done, "count": n, "hash": f"0x{h:016x}"})
+                entry = {"target": o.target, "console": o.name, "model": o.model, "op": op.name, "imm": list(op.imm),
+                         "mode": mode, "field": field, "seed": hex(seed), "start": start + done, "count": n,
+                         "hash": f"0x{h:016x}"}
+                if masks:
+                    entry["masks"] = {k: f"0x{masks[k]:016x}" for k in S.MASK_KEYS}
+                log.append(entry)
             if len(consoles) > 1 and len({h for h, _ in res}) > 1:
                 hash_diff = True
-                _bisect(consoles, op, mode, seed, start + done, n, field, base, found, show)
+                _bisect(consoles, op, mode, seed, start + done, n, field, base, found, show, masks)
             done += n
             if wall < 1.0 and chunk < (1 << 26):  # aim for about 1-2 s per request
                 chunk = min(chunk * 2, 1 << 26)
@@ -498,6 +589,28 @@ def sweep(consoles: list[Oracle], ops: list[T.Op], mode: str, field: str | None,
     if len(consoles) > 1:
         print(f"{differing} op(s) differ between {' and '.join(f'{o.name} ({o.model})' for o in consoles)}")
     return differing
+
+
+def replay(o: Oracle, ops: list[T.Op], mode: str, field: str | None, seed: int, start: int, count: int,
+           base_in: dict, out_path: Path) -> None:
+    """Runs sweep cases start..start+count-1 one by one (/exec-bin) and writes them like `record` does."""
+    o.check_table()
+    base = S.base_state(base_in)
+    total = 0
+    with out_path.open("w", encoding="utf-8") as f:
+        for op in ops:
+            if op.cls & T.MEM:
+                print(f"  [skip] {op.key}: memory instructions don't sweep")
+                continue
+            cases, outs = _replay([o], op, mode, seed, start, count, field, base)
+            for c, r in zip(cases, outs[0]):
+                ins = {k: hexs(k, v) for k, v in c.items() if k != "key"}
+                res = {k: hexs(k, r[k]) for k in relevant(op)}
+                f.write(json.dumps({"target": o.target, "model": o.model, "op": op.name, "imm": list(op.imm),
+                                    "word": f"0x{op.word:08x}", "in": ins, "out": res}) + "\n")
+            total += len(cases)
+            print(f"  {op.key:22s} {len(cases)} cases (sweep cases {start}..{start + count - 1})")
+    print(f"{total} cases from {o.name} ({o.model}) -> {out_path}")
 
 
 # ------------------------------------------------------------------ Rust export
@@ -669,8 +782,8 @@ def console(args, which: str) -> Oracle:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["selftest", "exec", "record", "compare", "compare-all", "sweep", "rust", "c",
-                                        "verify"])
+    ap.add_argument("command", choices=["selftest", "exec", "record", "compare", "compare-all", "sweep", "replay",
+                                        "rust", "c", "verify"])
     ap.add_argument("--ps3", action="append", help="PS3 oracle URL, e.g. http://192.168.1.50:8080 (repeatable)")
     ap.add_argument("--x360", action="append",
                     help="Xbox 360 oracle URL, e.g. http://192.168.1.60:8080 (repeatable: compare 360 models)")
@@ -684,6 +797,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mode", choices=["random", "counter"], default="random", help="sweep: generated inputs")
     ap.add_argument("--field", choices=S.FIELDS, help="sweep --mode counter: the operand that counts")
     ap.add_argument("--hashes-out", type=Path, help="sweep: save every chunk's hash (JSON Lines)")
+    ap.add_argument("--masks", help="sweep: hash only these output bits, e.g. fpscr=0,cr=0xe0000000 (names: "
+                                    + ", ".join(S.MASK_KEYS) + "; missing ones are all ones)")
     ap.add_argument("--seed", type=lambda x: int(x, 0), default=1, help="sweep seed, decimal or 0x hex")
     ap.add_argument("--fpscr", type=lambda x: int(x, 0), default=0, help="FPSCR in (default 0: round to nearest)")
     ap.add_argument("--vscr", type=lambda x: int(x, 0), default=0x00010000, help="VSCR in (default NJ=1)")
@@ -730,7 +845,21 @@ def main(argv: list[str]) -> int:
         base = json.loads(a.operands)
         base.setdefault("fpscr", a.fpscr)
         base.setdefault("vscr", a.vscr)
-        return 1 if sweep(cons, ops, a.mode, a.field, a.count, a.seed, base, a.start, hashes_out=a.hashes_out) else 0
+        return 1 if sweep(cons, ops, a.mode, a.field, a.count, a.seed, base, a.start, hashes_out=a.hashes_out,
+                          masks=parse_masks(a.masks)) else 0
+    if a.command == "replay":
+        if a.mode == "counter" and not a.field:
+            raise SystemExit("--mode counter needs --field (vb, fb, ra, ...)")
+        if not a.out:
+            raise SystemExit("replay needs --out")
+        if a.count > 1 << 16:
+            raise SystemExit("replay runs cases one by one: --count at most 65536 (use sweep for more)")
+        w = "x360" if a.x360 else "ps3"
+        base = json.loads(a.operands)
+        base.setdefault("fpscr", a.fpscr)
+        base.setdefault("vscr", a.vscr)
+        replay(console(a, w), pick_ops(w, a.op, a.imm), a.mode, a.field, a.seed, a.start, a.count, base, a.out)
+        return 0
     cons = consoles_of(a, "ps3") + consoles_of(a, "x360")
     if len(cons) != 2:
         raise SystemExit("compare needs exactly two consoles: --ps3 and --x360, or --x360 twice (two 360 models)")

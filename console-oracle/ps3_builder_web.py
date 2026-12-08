@@ -145,6 +145,7 @@ button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
         <div class="inline"><input id="x360_key"><button type="button" onclick="randKey360()">Random</button></div>
       </div>
       <div><label>360 USB folder (FAT32 stick root on this PC)</label><input id="x360_usb" placeholder="the stick's mount folder"></div>
+      <div><label><input type="checkbox" id="x360_is_e" style="width:auto"> The 360 is a 360 E (for the Bad Update stick)</label></div>
       <div><label>Existing libxenon toolchain (optional)</label><input id="x360_devkit" placeholder="blank: build one in .xenondev/"></div>
       <div><label>360 USB link cable, PC end (optional)</label><input id="x360_link" placeholder="blank: network; /dev/ttyUSB1, or the BT adapter address on the TV"></div>
       <div style="grid-column:1/-1;font-size:12px;color:#fbbf24">USB link: two USB-to-TTL serial adapters (PL2303 at the console end) wired as in the README. Never join a console and the PC with a plain USB cable: it can damage the USB ports.</div>
@@ -153,6 +154,7 @@ button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
       <button class="g2" onclick="runAction('/api/x360_toolchain')">A. Build 360 Toolchain (long)</button>
       <button class="g" onclick="runAction('/api/x360_build')">B. Build 360 Oracle</button>
       <button onclick="runAction('/api/x360_softmod_usb')">First time: put Peer Pressure on the USB stick</button>
+      <button onclick="runAction('/api/x360_badupdate_usb')">Or: make the Bad Update stick (from x360/badupdate/)</button>
       <button class="pu" onclick="runAction('/api/x360_deploy')">C. Copy to USB as xenon.elf</button>
       <button class="cy" onclick="runAction('/api/x360_test')">Test 360 Node</button>
       <button class="g" onclick="runAction('/api/selftest', {which: 'x360'})">Self-test 360</button>
@@ -235,7 +237,8 @@ function gatherCfg() {
     x360_usb: document.getElementById('x360_usb').value.trim(),
     x360_devkit: document.getElementById('x360_devkit').value.trim(),
     ps3_link: document.getElementById('ps3_link').value.trim(),
-    x360_link: document.getElementById('x360_link').value.trim()
+    x360_link: document.getElementById('x360_link').value.trim(),
+    x360_is_e: document.getElementById('x360_is_e').checked ? '1' : ''
   };
 }
 
@@ -379,6 +382,7 @@ async function pollState() {
       for (const k of ['port','api_key','ps3_ip','ftp_user','ftp_pass','title','appid','x360_ip','x360_port','x360_key','x360_usb','x360_devkit','ps3_link','x360_link']) {
         if (s.config[k] !== undefined) document.getElementById(k).value = s.config[k];
       }
+      document.getElementById('x360_is_e').checked = s.config.x360_is_e === '1';
       if (s.archives && s.archives.length && !document.getElementById('archive_path').value) {
         document.getElementById('archive_path').value = s.archives[0];
       }
@@ -594,6 +598,9 @@ class BuilderHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True})
             elif self.path == "/api/x360_build":
                 BACKEND.action_x360_build(data)
+                self._send_json(200, {"ok": True})
+            elif self.path == "/api/x360_badupdate_usb":
+                BACKEND.action_x360_badupdate_usb(data)
                 self._send_json(200, {"ok": True})
             elif self.path == "/api/x360_softmod_usb":
                 BACKEND.action_x360_softmod_usb(data)

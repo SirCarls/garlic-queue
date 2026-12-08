@@ -9,6 +9,8 @@
 - Stop: `garlic-queue stop` (or creating <data_dir>/STOP) makes the runner finish the call in flight and exit.
 - One runner per data folder: <data_dir>/runner.lock is created atomically and holds the runner's own token and a
   heartbeat. A lock with no heartbeat for its stale time (a crashed runner) is taken over.
+- Several servers ([servers.NAME], garlic_queue/pool.py): the runner works on as many jobs at once as the servers
+  have slots, one per free slot, each job still one model call at a time. With one server it works as before.
 - Cancel while running: `cancel` leaves a <id>.cancel marker next to the job; the runner honors it before it saves,
   so a long model call can't overwrite the cancellation.
 
@@ -23,6 +25,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -30,7 +33,7 @@ from pathlib import Path
 
 from . import tasks
 from . import logs
-from .client import LLMError, PromptTooLarge, ServerUnavailable
+from .client import LLMError, NoAgreement, PromptTooLarge, ServerUnavailable
 from .config import REASONING_EFFORTS
 from .tally import Tally
 
@@ -344,13 +347,20 @@ class Runner:
     def _llm_for(self, job):
         def llm(messages, topic, max_tokens=None):
             try:
+                # Log triage only sums up lines: no thinking (on a slow server it's minutes saved), unless the job
+                # asks for some. Everything else follows the job's or the settings' choice.
+                quick = job["kind"] == "log_triage" and not job.get("reasoning_effort")
                 answer, seconds = self.client.chat(messages, max_tokens=max_tokens,
-                                                   reasoning_effort=job.get("reasoning_effort"))
+                                                   reasoning_effort=job.get("reasoning_effort"),
+                                                   enable_thinking="off" if quick else None)
             except (PromptTooLarge, ServerUnavailable):
                 raise                       # no model call happened: nothing to tally
             except LLMError:
                 job["calls"].append(self._count(topic, "no answer", 0.0))
                 raise
+            member = getattr(self.client, "last_server", None)
+            if member is not None and member.name != "main":
+                topic = f"{topic} [{member.title}]"     # which server answered, when there are several
             job["calls"].append(self._count(topic, "answered", seconds))
             return answer
 
@@ -359,13 +369,16 @@ class Runner:
             task can shrink what it sends instead of failing. Leaves room for the per-message overhead."""
             return max(0, int((self.client.prompt_budget(max_tokens) - 24) * self.s.chars_per_token))
         llm.room_chars = room_chars
+        llm.settings = self.s               # for tasks whose model may use helpers (qa with consoles)
         return llm
 
     MAX_UNAVAILABLE_ONCE = 8      # with the waits below: about 25 minutes without a server
 
     def run_one_step(self, job):
+        """One model call for one job. Returns True when no server could take it (the job keeps its place)."""
         task = tasks.get(job["kind"])
         job["status"] = "working"
+        unavailable = False
         try:
             task.step(job["state"], self._llm_for(job))
             job["error"], job["fails"] = None, 0
@@ -377,6 +390,10 @@ class Runner:
             self.unavailable += 1
             self.retry_after = e.retry_after
             job["status"], job["error"] = "queued", f"waiting for the server: {e}"
+            unavailable = True
+        except NoAgreement as e:
+            # The servers' answers differ (cross_check): asking again gives the same split, so it's not retried.
+            job["status"], job["error"] = "failed", f"{e}. Settle it another way (a calculator, a test, a person)."
         except Exception as e:  # noqa: BLE001 - one bad job must never stop the runner
             job["fails"] += 1
             job["error"] = str(e) if isinstance(e, (LLMError, ValueError)) else f"{type(e).__name__}: {e}"
@@ -395,12 +412,22 @@ class Runner:
             # e.g. an antivirus scanner holding the file on Windows; the job is retried from its last save
             self.log(f"{now()} could not save job {job['id']} ({type(e).__name__}); will try again")
             self.sleep(2)
+        return unavailable
+
+    def workers(self):
+        """Jobs worked on at once: the servers' slots when there are several servers (a pool), else 1."""
+        return max(1, getattr(self.client, "total_slots", 1)) if getattr(self.client, "members", None) else 1
 
     def run(self, once=False, idle_seconds=30, max_steps=0):
         """once: exit when the queue is empty. max_steps: stop after this many model calls (0 = no limit)."""
         self.lock = RunnerLock(self.store.lock_file, stale_seconds=stale_after(self.s))
         self.lock.acquire()                         # first the lock, so a refused second runner touches nothing
         self.store.stop_file.unlink(missing_ok=True)  # an old stop request from before this run
+        if self.workers() > 1:
+            try:
+                return self._run_parallel(self.workers(), once, idle_seconds, max_steps)
+            finally:
+                self.lock.release()
         steps = 0
         try:
             while True:
@@ -436,6 +463,68 @@ class Runner:
                     self._wait(self.s.pause_seconds)
         finally:
             self.lock.release()
+
+    def _run_parallel(self, count, once, idle_seconds, max_steps):
+        """`count` workers, each taking the next job no other worker has, so every free server slot is busy. The
+        pool sends each call to a free server; this thread keeps the runner lock's heartbeat going."""
+        guard, stop = threading.Lock(), threading.Event()
+        busy, steps = set(), [0]
+
+        def stop_asked():
+            if self.store.stop_file.exists():
+                if not stop.is_set():
+                    self.log(f"{now()} stop requested; exiting after the calls in flight")
+                stop.set()
+            return stop.is_set()
+
+        def worker():
+            unavailable = 0
+            while not stop_asked():
+                with guard:
+                    job = pick_next([j for j in self.store.open_jobs() if j["id"] not in busy], self.last_track)
+                    if job is not None:
+                        busy.add(job["id"])
+                        self.last_track = job["track"]
+                    elif once and not busy:
+                        stop.set()
+                if job is None:
+                    stop.wait(idle_seconds if not once else 0.2)
+                    continue
+                try:
+                    was_unavailable = self.run_one_step(job)
+                finally:
+                    with guard:
+                        busy.discard(job["id"])
+                        steps[0] += 1
+                        if max_steps and steps[0] >= max_steps:
+                            stop.set()
+                if was_unavailable:
+                    unavailable += 1
+                    if once and unavailable >= self.MAX_UNAVAILABLE_ONCE:
+                        self.log(f"{now()} no server has been free {unavailable} times in a row; stopping this "
+                                 "worker (jobs keep their place)")
+                        return
+                    wait = self.retry_after or min(600, 15 * 2 ** (unavailable - 1))
+                    self.log(f"{now()} no server free; this worker tries again in {wait} s")
+                    stop.wait(wait)
+                else:
+                    unavailable = 0
+                    stop.wait(self.s.pause_seconds)
+
+        self.log(f"{now()} {count} workers: one job per free server slot")
+        threads = [threading.Thread(target=worker, name=f"garlic-queue-worker-{i + 1}", daemon=True)
+                   for i in range(count)]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            if self.lock:
+                self.lock.beat()
+            stop_asked()
+            for t in threads:
+                t.join(timeout=0.5)
+        if self.store.stop_file.exists():
+            self.store.stop_file.unlink(missing_ok=True)
+        return steps[0]
 
     def _wait(self, seconds):
         end = time.monotonic() + seconds

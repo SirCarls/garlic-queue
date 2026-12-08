@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import logs
+from . import backends, logs
 
 # Everything a broken or wrong server can make urllib raise. http.client.HTTPException covers a server on the
 # wrong port that doesn't speak HTTP at all (BadStatusLine and friends).
@@ -24,14 +24,29 @@ class LLMError(RuntimeError):
     pass
 
 
+class ServerTimedOut(LLMError):
+    """The server took the question but didn't answer within timeout_seconds. On its own it's the request's
+    failure (as before); in a pool of servers the next server is asked instead, since a PC can be busy with its own
+    use (garlic_queue/pool.py)."""
+
+
 class ServerUnavailable(LLMError):
     """The server can't be reached or says it's busy (connection refused, HTTP 429/502/503/504): nothing is wrong
     with the job itself, so the queue waits and tries again instead of counting a failure. retry_after: the seconds
-    the server asked us to wait (its Retry-After header), or None."""
+    the server asked us to wait (its Retry-After header), or None. retryable: an HTTP 503 or a connection the server
+    dropped mid-request, which the `retries` setting sends again (a refused connection means it's off: not retried)."""
 
-    def __init__(self, message, retry_after=None):
+    def __init__(self, message, retry_after=None, retryable=False):
         super().__init__(message)
         self.retry_after = retry_after
+        self.retryable = retryable
+
+
+# Connections the server dropped mid-request (a reset, or it closed without answering): a restart or an overloaded
+# server, worth one more try with `retries` (coordinator 2026-12-08: one retry on a reset or 503 for the laptops).
+DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected,
+           http.client.IncompleteRead)
+RETRY_PAUSE = 5          # seconds before sending again, unless the server's Retry-After says (at most 30)
 
 
 def retry_after_seconds(headers):
@@ -41,6 +56,16 @@ def retry_after_seconds(headers):
     except (AttributeError, ValueError):
         return None
     return min(600, max(1, value))
+
+
+class Unchecked(ServerUnavailable):
+    """A cross_check answer that no second server could check (all the others off or busy): not used on its own.
+    Like any ServerUnavailable the queue tries again later; a caller can also settle it another way."""
+
+
+class NoAgreement(LLMError):
+    """A question asked with cross_check got different final answers from the servers, and no two of them agreed
+    (garlic_queue/crosscheck.py). Asking again won't help: settle it another way (a calculator, a test, a person)."""
 
 
 class ReplyCutOff(LLMError):
@@ -118,10 +143,14 @@ def _error_detail(body):
 
 
 class Client:
-    def __init__(self, settings, opener=None):
+    def __init__(self, settings, opener=None, sleep=time.sleep):
         self.s = settings
         self._opener = opener or _OPENER.open
         self._context = None
+        self._sleep = sleep
+        # (folder, server name): where this server's requests are noted for the window's Models tab
+        # (server_activity.py). The pool and make_client set it; None notes nothing.
+        self.activity = None
 
     # ------------------------------------------------------------------ http
     def _headers(self):
@@ -140,6 +169,9 @@ class Client:
         """The server's context window: config value, else llama.cpp /props, else /v1/models metadata, else fallback."""
         if self.s.context_tokens:
             return self.s.context_tokens
+        if self.s.backend_kind:
+            # A program or an MCP tool has no address to ask: its window is whatever the settings say.
+            return self.s.fallback_context_tokens
         if self._context:
             return self._context
         root = self.s.server_root
@@ -188,38 +220,110 @@ class Client:
         return est
 
     # ------------------------------------------------------------------ chat
-    def chat(self, messages, max_tokens=None, temperature=None, reasoning_effort=None):
+    @property
+    def where(self):
+        """Where questions go, for logs and messages: the chat address, or a backend's safe label (README 9d)."""
+        return backends.label(self.s.backend) if self.s.backend_kind else self.s.chat_url
+
+    def chat(self, messages, max_tokens=None, temperature=None, reasoning_effort=None, enable_thinking=None):
         """chat_once, with one log line per request: where it went, how big, how long, how it ended. The question
         and the answer are only logged with debug on."""
         log = logs.get("client")
         size = sum(len(m.get("content") or "") for m in messages) if isinstance(messages, list) else len(messages)
         started = time.monotonic()
+        noted = self._note_start(messages)
         try:
-            answer, seconds = self.chat_once(messages, max_tokens, temperature, reasoning_effort)
-        except Exception as e:
-            log.warning(f"request to {self.s.chat_url} failed after {time.monotonic() - started:.1f} s "
-                        f"({size} characters in): {type(e).__name__}: {e}")
+            answer, seconds = self._chat_with_retries(log, size, started, messages, max_tokens, temperature,
+                                                      reasoning_effort, enable_thinking)
+        except PromptTooLarge:
+            self._note_end(noted, forget=True)      # never sent: a pool asks the next server
             raise
-        log.info(f"request to {self.s.chat_url}: {size} characters in, {len(answer)} out, {seconds:.1f} s")
+        except Exception as e:
+            self._note_end(noted, error=f"{type(e).__name__}: {e}")
+            raise
+        self._note_end(noted, answer=answer)
+        log.info(f"request to {self.where}: {size} characters in, {len(answer)} out, {seconds:.1f} s")
         if log.isEnabledFor(logging.DEBUG):
             log.debug(f"question: {str(messages)[:4000]}")
             log.debug(f"answer: {answer[:4000]}")
         return answer, seconds
 
-    def chat_once(self, messages, max_tokens=None, temperature=None, reasoning_effort=None):
+    def _note_start(self, messages):
+        if not self.activity:
+            return None
+        from . import server_activity
+        folder, name = self.activity
+        return server_activity.started(folder, name, messages, keys=(self.s.api_key,))
+
+    def _note_end(self, request_id, answer=None, error=None, forget=False):
+        if not self.activity or request_id is None:
+            return
+        from . import server_activity
+        folder, name = self.activity
+        server_activity.finished(folder, name, request_id, answer=answer, error=error, keys=(self.s.api_key,),
+                                 forget=forget)
+
+    def _chat_with_retries(self, log, size, started, messages, max_tokens, temperature, reasoning_effort,
+                           enable_thinking):
+        """chat_once, sent again (`retries` times) after an HTTP 503 or a dropped connection."""
+        tries = 0
+        while True:
+            try:
+                answer, seconds = self.chat_once(messages, max_tokens, temperature, reasoning_effort,
+                                                 enable_thinking)
+                break
+            except ServerUnavailable as e:
+                if not e.retryable or tries >= max(0, int(getattr(self.s, "retries", 0) or 0)):
+                    log.warning(f"request to {self.where} failed after {time.monotonic() - started:.1f} s "
+                                f"({size} characters in): {type(e).__name__}: {e}")
+                    raise
+                tries += 1
+                wait = min(30, e.retry_after or RETRY_PAUSE)
+                log.info(f"request to {self.where}: {e}; sending it again in {wait} s (retry {tries} of "
+                         f"{self.s.retries})")
+                self._sleep(wait)
+            except Exception as e:
+                log.warning(f"request to {self.where} failed after {time.monotonic() - started:.1f} s "
+                            f"({size} characters in): {type(e).__name__}: {e}")
+                raise
+        return answer, seconds
+
+    def reply_tokens(self, max_tokens=None, enable_thinking=None):
+        """The max_tokens actually sent: the answer's own tokens, plus thinking_tokens on a server that thinks first
+        (its thinking counts against max_tokens on most servers, so without the extra room it never gets to answer)."""
+        switch = self.s.enable_thinking if enable_thinking is None else enable_thinking
+        extra = self.s.thinking_tokens if switch != "off" else 0
+        return (max_tokens or self.s.max_reply_tokens) + extra
+
+    def chat_once(self, messages, max_tokens=None, temperature=None, reasoning_effort=None, enable_thinking=None):
         """Returns (answer_text, seconds). Raises LLMError on any failure, PromptTooLarge before sending.
-        reasoning_effort: this call's thinking setting; None uses the settings file's."""
+        reasoning_effort: this call's thinking setting; None uses the settings file's. enable_thinking: "on", "off"
+        or "" (leave it to the server) for this call; None uses the settings file's."""
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
-        max_tokens = max_tokens or self.s.max_reply_tokens
+        switch = self.s.enable_thinking if enable_thinking is None else enable_thinking
+        if enable_thinking is None and reasoning_effort and self.s.enable_thinking:
+            # This call's own think choice ("Think harder", --think) also flips a server that thinks by its
+            # template switch: none = off, any effort = on.
+            switch = "off" if reasoning_effort == "none" else "on"
+        max_tokens = self.reply_tokens(max_tokens, switch)
         self.check_size(messages, max_tokens)
+        if self.s.backend_kind:
+            return self._ask_backend(messages, max_tokens)
         body = {"messages": messages, "max_tokens": max_tokens,
                 "temperature": self.s.temperature if temperature is None else temperature}
         if self.s.model:
             body["model"] = self.s.model
+        for name in ("top_p", "top_k", "presence_penalty"):     # sampling extras: only when set (0 = the server's)
+            if getattr(self.s, name, 0):
+                body[name] = getattr(self.s, name)
         effort = self.s.reasoning_effort if reasoning_effort is None else reasoning_effort
         if effort:
             body["reasoning_effort"] = effort    # only when set: see docs/LOCAL-LLMS.md, thinking
+        if switch in ("on", "off"):
+            # The model's own chat template switch (llama.cpp's llama-server, Garlic LLM, vLLM and others pass it to
+            # the template; Qwen3-style models read enable_thinking). Only sent when set, like reasoning_effort.
+            body["chat_template_kwargs"] = {"enable_thinking": switch == "on"}
         req = urllib.request.Request(self.s.chat_url, data=json.dumps(body).encode("utf-8"),
                                      headers=self._headers(), method="POST")
         started = time.monotonic()
@@ -238,7 +342,8 @@ class Client:
             if e.code in (429, 502, 503, 504):
                 raise ServerUnavailable(f"HTTP {e.code} from the server (busy, still loading a model, or rate "
                                         "limited)" + (f": {detail}" if detail else ""),
-                                        retry_after_seconds(e.headers) if e.headers else None) from None
+                                        retry_after_seconds(e.headers) if e.headers else None,
+                                        retryable=e.code == 503) from None
             if e.code == 400 and any(c.encode() in raw_error for c in TOO_LARGE_CODES):
                 # Our size estimate said it fits, the server's own count says it doesn't: the text has more tokens
                 # per character than chars_per_token assumes (code and non-English text often do).
@@ -250,13 +355,18 @@ class Client:
                     413: " (the question is too big for the server)"}.get(e.code, "")
             raise LLMError(f"HTTP {e.code} from the server{hint}" + (f": {detail}" if detail else "")) from None
         except (TimeoutError, socket.timeout):
-            raise LLMError(f"the server didn't answer within {self.s.timeout_seconds} s; it may be busy or slow. "
-                           "Raise timeout_seconds, or lower max_reply_tokens") from None
+            raise ServerTimedOut(f"the server didn't answer within {self.s.timeout_seconds} s; it may be busy or "
+                                 "slow. Raise timeout_seconds, or lower max_reply_tokens") from None
         except urllib.error.URLError as e:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
-                raise LLMError(f"the server didn't answer within {self.s.timeout_seconds} s") from None
+                raise ServerTimedOut(f"the server didn't answer within {self.s.timeout_seconds} s") from None
+            if isinstance(e.reason, DROPPED):
+                raise ServerUnavailable(f"the server dropped the connection ({type(e.reason).__name__})",
+                                        retryable=True) from None
             raise ServerUnavailable(f"could not reach the server ({type(e.reason).__name__}): is it running, "
                                     "and is base_url right?") from None
+        except DROPPED as e:
+            raise ServerUnavailable(f"the server dropped the connection ({type(e).__name__})", retryable=True) from None
         except (OSError, http.client.HTTPException) as e:
             raise ServerUnavailable(f"the connection failed ({type(e).__name__}); is base_url the right address and "
                            "port?") from None
@@ -295,3 +405,22 @@ class Client:
                               "tokens mid-answer (on most servers thinking counts too); raise max_reply_tokens or "
                               "--max-tokens, or turn thinking down (reasoning_effort, docs/LOCAL-LLMS.md section 10)")
         return mask_secret(answer, self.s.api_key), seconds
+
+    def _ask_backend(self, messages, max_tokens):
+        """A cmd: program or an mcp: tool answers instead of a server (README section 9d). It gets the whole
+        conversation as one text; max_tokens, temperature and the thinking switches are the program's own business."""
+        key = self.s.api_key
+        started = time.monotonic()
+        try:
+            answer = backends.ask(self.s.backend, messages, self.s.timeout_seconds)
+        except backends.BackendFailed as e:
+            raise LLMError(mask_secret(str(e), key)) from None
+        seconds = time.monotonic() - started
+        answer = answer or ""
+        if self.s.strip_thinking and thinking_unfinished(answer):
+            raise ReplyCutOff(f"{self.where} stopped while still thinking (its answer has <think> without </think>)")
+        if self.s.strip_thinking:
+            answer = strip_thinking(answer)
+        if not answer.strip():
+            raise LLMError(f"{self.where} gave an empty answer")
+        return mask_secret(answer.strip(), key), seconds

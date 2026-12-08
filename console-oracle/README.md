@@ -9,8 +9,8 @@ compiled-in table (`oracle/ops_table.py`), never game code.
 
 | Console | CPU | Instructions | Program |
 |---|---|---|---|
-| PlayStation 3 | Cell PPU | PowerPC integer, FPU, AltiVec (352 entries) | `ps3-math-node.pkg` (PSL1GHT) |
-| Xbox 360 | Xenon | the same plus every non-memory VMX128 instruction: 59, or 64 counting the compare forms that set CR6 (1,045 entries) | `xenon_oracle.elf32` (libxenon, from XeLL) |
+| PlayStation 3 | Cell PPU | PowerPC integer, FPU, AltiVec (379 entries) | `ps3-math-node.pkg` (PSL1GHT) |
+| Xbox 360 | Xenon | the same plus every non-memory VMX128 instruction (59, or 64 counting the compare forms that set CR6), more carry forms, and loads, stores and `dcbz`/`dcbz128` on a scratch buffer (1,152 entries) | `xenon_oracle.elf32` (libxenon, from XeLL) |
 
 Entries include every immediate form (all 256 `vpermwi128` patterns, all `vpkd3d128` type/mode/shift
 combinations, and so on).
@@ -37,6 +37,14 @@ Emulators such as Unicorn/QEMU can't run VMX128 at all, and they don't always ma
 estimate instructions (`fres`, `frsqrte`, `vrefp`, `vrsqrtefp`, their 128 forms), denormal handling, NaN bits
 or saturation. A decomp or recomp that must be bit-exact needs the hardware's answer, and this gives it on
 demand, or as recorded test tables for `cargo test`, a C/C++ test suite, or any other language.
+
+**One thing the PS3 can't stand in for: the processor's mode.** The PS3 runs its app in 64-bit mode, while Xbox 360
+games use 32-bit-mode CR0 and carry (Power ISA Book I: in 32-bit mode CR0 compares the low word of the result and the
+carry comes out of bit 32; in 64-bit mode both use the whole register). So for an Xbox 360 project the PS3 is not
+the reference for CR0 after integer record forms (`add.`, `and.`, `rlwinm.`, ...) or for the carry of `addc`,
+`adde`, `subfc`, `subfe`, `addic`, `subfic`, `addme`, `addze`, `subfme` and `subfze`: check those on the Xbox 360.
+Every other result (`rd`, float, vector, the shifts' carry) is the same on both. garlic-queue adds a note to a PS3
+answer for those instructions.
 
 ## What you need
 
@@ -78,7 +86,9 @@ through five steps:
 
 1. **Consoles:** tick PlayStation 3, Xbox 360 or both.
 2. **Settings:** the key (**New** makes a strong key), how to connect, and for the 360 the USB stick folder.
-   With the oracle app running, **Find my consoles** searches your own network and fills in the addresses.
+   With the oracle app running, **Find my consoles** searches your own home network (not container bridges or
+   VPNs; the key is sent only to machines that answer as an oracle) and fills in the addresses. A console busy
+   with another program is asked again before it counts as missing.
    *Connect by* picks Network, USB cable (plugged-in adapters are listed), BT adapter (a USB Bluetooth adapter
    in the console: type the address its TV shows) or Bluetooth (PS3 as a keyboard; **Copy start command** gives
    the line to run). **Test connection** says what's wrong, in plain words, if it doesn't work.
@@ -384,6 +394,7 @@ it needs formatting as **FAT32** on a PC first (that erases the stick).
 | The package isn't in the list | On a stick: the file must be straight on the stick, not in a folder. The stick must be FAT32. |
 | The PS3 says the data is broken or corrupted | The copy got cut off. Send it again. |
 | **PS3 Math Oracle** isn't in the Game column | Restart the PS3 once and look again. |
+| The app freezes or the screen stops changing | Hold the power button to turn the PS3 off, turn it on (and run Enable HEN). Then open `http://<PS3 address>/dev_hdd0/game/MATHV0001/USRDIR/boot.log` in a browser on the PC: it lists each startup step, and a "STUCK" line says where the app stopped. Send that file along when you ask for help. |
 
 **Updating later:** build again and install the same way. The new version replaces the old one by itself.
 
@@ -605,6 +616,22 @@ stay off Xbox Live, use an offline profile). Bad Update installs nothing, so it 
    **xell-2f.bin** (the version for Bad Update) into the folder and rename it to **xell.bin**. (The new xell.bin
    only works on the 360 E; the old one works on every other model.)
 6. Check the top of the stick has no `updflash.bin` or `updxell.bin` (they rewrite the 360's memory). Eject it.
+
+#### Shortcut for step 2: BadBuilder (Windows)
+
+BadBuilder (https://github.com/Pdawg-bytes/BadBuilder, newest release) does most of step 2 for you: it formats
+the stick and puts Bad Update, XeUnshackle, Aurora and XeXMenu on it, and the 17559 dashboard update if you ask.
+Its releases are Windows programs that need **Run as administrator**. On Linux (or anywhere), the builder's own **Make the Bad Update stick** button does the same from your downloads: see `x360/badupdate/ABOUT.md`.
+
+1. Download the **XeLL Launch** zip (step 2's list) first, and on a 360 that isn't a 360 E do step 2's point 5 to
+   its folder before zipping it again.
+2. Start BadBuilder. Pick **BadUpdate** as the exploit and **XeUnshackle** as the bootstrap. Pick the stick
+   carefully: BadBuilder **erases** the drive you choose.
+3. In its homebrew menu, add the XeLL Launch zip as custom homebrew and make it the **default launch**, so
+   XeUnshackle starts XeLL (and so the oracle) by itself after Bad Update.
+4. Let it build the stick. Then check: the stick has XeLL Launch's folder with its **xell.bin** next to its `.xex`,
+   and no `updflash.bin` or `updxell.bin` at the top.
+5. Go on with step 3, then step 4. (With XeLL Launch as the default launch, step 4's point 3 happens by itself.)
 
 #### Step 3: start Bad Update (every time you turn the 360 on)
 
@@ -899,6 +926,32 @@ To check your own emulator or recompiler over the same billions of cases, save t
 case (`gen_case`) and the hash (`hash_case`) exactly as the consoles compute them (the C code is in
 `oracle/oracle_common.c` if your model is in C or C++).
 
+**Masks: hash only the bits you model.** A model often leaves some output bits alone on purpose (the FPSCR's
+sticky flags, CR0's summary bit, the high word of a 32-bit result). Without masks one such bit makes every chunk's
+hash differ, and the real differences are lost in the noise. `--masks` names the bits that count, per output:
+`vd`, `vscr`, `fd`, `fpscr`, `rd`, `xer`, `cr` (a name left out counts all its bits):
+
+```sh
+python3 tools/oracle_client.py sweep --ps3 http://192.168.1.50:8080 --op fadd --masks fpscr=0 --hashes-out h.jsonl
+python3 tools/oracle_client.py sweep --ps3 http://192.168.1.50:8080 --op 'fcmp*' --masks fpscr=0,cr=0x0f000000
+```
+
+The console ANDs each output with its mask before hashing (`vd`'s mask applies to both 64-bit halves), and echoes
+the masks back. Masks need the app built with this feature (`GET /api/status` says `"sweep_masks": true`); an older
+app ignores them, so the client refuses rather than hash the wrong bits. All-ones masks give the same hash as no
+masks. `oracle/sweep.py`'s `hash_case(..., masks=...)` computes the same masked hash on the PC.
+
+**Replay: see the cases behind a hash.** Once a chunk's hash differs from your model's, `replay` runs that chunk's
+cases one by one and writes them like `record` does (inputs and the console's outputs), so you can find the exact
+case:
+
+```sh
+python3 tools/oracle_client.py replay --ps3 http://192.168.1.50:8080 --op fadd --seed 1 --start 65536 --count 256 --out c.jsonl
+```
+
+Use the same `--mode`, `--seed` and `--field` as the sweep. A replay is slow (about 400 cases per request), so
+narrow the chunk first with smaller `--start`/`--count` sweeps, which are fast.
+
 `verify` works with a model in any language: your program reads one JSON line per case on stdin
 (`{"op", "imm", "word", "in": {...}}`) and prints one JSON line with the outputs it computes
 (`{"vd": "0x...", "fd": "0x...", ...}`). `tools/example_model.py` is a 60-line example.
@@ -922,8 +975,9 @@ All requests except the page itself (`GET /`) need `X-API-Key`. Both consoles se
 | `GET /ops-list` | every instruction name with its formula and allowed immediates (the web page's list) |
 | `POST /exec` | one instruction as JSON, e.g. `{"op": "vrlimi128", "imm": [8, 0], "vd": "...", "vb": "..."}` |
 | `POST /exec-bin` | 1-400 binary records of 160 bytes (layout in `oracle/oracle_common.h`), answered in place |
-| `POST /sweep` | `{"op", "imm", "mode", "seed", "start", "count", "field"}` plus fixed operands; answers `{"hash", "ms"}` |
-| `GET /api/status` | address, counters, table hash |
+| `POST /exec-mem` | 360 memory instructions: 1-150 records of 416 bytes (a 160-byte record, then the 256-byte scratch buffer before; answered with it after) |
+| `POST /sweep` | `{"op", "imm", "mode", "seed", "start", "count", "field"}` plus fixed operands and optional `"masks": {"vd": "0x...", ...}`; answers `{"hash", "ms", "masked"}` (and the masks it used) |
+| `GET /api/status` | address, counters, table hash; `"sweep_masks": true` when `/sweep` takes masks |
 
 Registers are fixed: **vD=v1 vA=v2 vB=v3 vC=v4, fD=f1 fA=f2 fB=f3 fC=f4, rD=r5 rA=r6 rB=r7 rC=r8.** Operands
 keep the PowerPC's order: `fmadd` is fD = fA×fC + fB, `vmaddfp` is vD = vA×vC + vB, and `vmaddfp128` is
@@ -933,6 +987,8 @@ kind, CR, XER, FPSCR and VSCR after the instruction. The FPSCR's five exception-
 cleared on the way in, so an enabled exception can't trap and stop the console program; everything else
 (rounding mode, NI, sticky bits) goes in as sent.
 
+**Memory instructions (Xbox 360 only).** Loads, stores (integer, byte-reversed, float, AltiVec element, `lvx`, `lvlx`/`lvrx`, their `stv*` and VMX128 forms, `lvsl`/`lvsr`) and `dcbz`/`dcbz128` run on the console's own 256-byte scratch buffer, never anywhere else: the console always sets rA (r6) to the buffer and treats rB (r7) as the offset into it, clamped so the access stays inside and rounded down to the access size. With `"unaligned": 1` (in `/exec`; bit 0 of the record's word at offset 92 in `/exec-bin` and `/exec-mem`) an integer access keeps an unaligned offset. `/exec` takes `"mem"` (up to 512 hex digits for the start of the buffer; the rest is the bytes 00 01 02 .. FF) and answers with `offset` and the whole buffer as `mem`; `/exec-bin` starts from 00 01 .. FF and answers with the buffer's CRC-32 at offset 92. Replies report rA as 0. Memory instructions don't sweep. The buffer is 256-byte aligned, so an address's low bits equal the offset's (what `lvsl`, `lvlx` and `dcbz` depend on).
+
 **Adding an instruction:** add a line to `oracle/ops_table.py`, rebuild both programs, redeploy. The table hash
 changes, so a client with a different table refuses to run until both sides match.
 
@@ -941,7 +997,7 @@ changes, so a client with a different table refuses to run until both sides matc
 - Each table entry is two compiled-in words, the instruction and `blr`, called from one runner
   (`oracle_run` in `oracle/oracle_common.c`). It loads the register state, calls the entry, stores everything,
   and puts the caller's FPSCR and VSCR back. Nothing is generated or patched at run time.
-- The encodings are checked: the 352 PowerPC/AltiVec words against LLVM's assembler, and the 693 VMX128 words
+- The encodings are checked: the 379 PowerPC/AltiVec words against LLVM's assembler, and the 693 VMX128 words
   against two independent decoders (Xenia's and libxenon's binutils VMX128 patch).
 - The 360 program writes nothing to the console's storage. The PS3 program writes only its own port setting.
 - The TV panel (`oracle/tvui.c`) and the web page (`oracle/page.html`) are shared by both programs; the page is
@@ -949,9 +1005,11 @@ changes, so a client with a different table refuses to run until both sides matc
 
 ## Safe to run on the consoles
 
-- The table holds only register-to-register instructions: no loads or stores, branches, traps, system calls,
-  cache or SPR/MSR instructions (checked by opcode for every entry, PS3 and 360), so an entry can't touch memory,
-  jump anywhere or reach privileged state. Encodings are checked against LLVM (PowerPC/AltiVec) and two VMX128
+- The table holds register-to-register instructions and, on the 360 only, a fixed list of loads, stores and
+  `dcbz`/`dcbz128` that always run on the console's own 256-byte scratch buffer (rA and rB are set by the console,
+  not the request). No branches, traps, system calls, other cache, sync, reservation or SPR/MSR instructions, and
+  no update forms. `ops_table.py` checks every entry's opcode against these lists before it writes a header, so an
+  entry can't reach other memory, jump anywhere or reach privileged state. Encodings are checked against LLVM (PowerPC/AltiVec) and two VMX128
   decoders. The PS3 table has no VMX128 entries, so it never meets an instruction the Cell can't run.
 - The runner saves and restores everything it changes (registers, FPSCR, VSCR) and clears the FPSCR
   exception-enable bits, so no instruction can raise an exception. Integer divide by zero doesn't trap on

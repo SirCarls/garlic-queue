@@ -50,3 +50,7 @@ x360/source/link.h
 *.bin
 *.iso
 *.xex
+
+# Bad Update downloads (README "Bad Update"): the user's own files, never published
+x360/badupdate/*
+!x360/badupdate/ABOUT.md

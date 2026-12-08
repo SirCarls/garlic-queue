@@ -1,0 +1,423 @@
+GARLIC-QUEUE GUIDE
+==================
+
+This file tells a person, or a small AI model helping a person, how to set up and use garlic-queue.
+It assumes nothing. Follow the steps in order. Every command can be copied exactly.
+The same text is on the window's Guide tab. The command "garlic-queue guide" prints it.
+The full manual is README.md. The picture-by-picture first-time guide is docs/START-HERE.md.
+
+
+HOW TO READ THIS FILE
+---------------------
+- One fact per line.
+- "The folder" means the garlic-queue folder: the one that holds garlic.sh, garlic.bat and this file.
+- A command is on its own line, indented by 4 spaces. Type it in a terminal opened in the folder, then press Enter.
+- On Windows, the terminal is PowerShell. Write .\garlic.bat where this file writes sh garlic.sh.
+- "sh garlic.sh" works as it is: no chmod, no install. Only Python 3.11 or newer is needed.
+- "Expected:" says what you should see. If you see something else, go to section 12.
+- Addresses such as 192.168.1.50 are examples. Use your own.
+
+
+0. QUICK REFERENCE (machine-readable)
+-------------------------------------
+OPEN_WINDOW          = sh garlic.sh                      (Windows: .\garlic.bat)
+CHECK_EVERYTHING     = sh garlic.sh doctor               (Expected last line: All set.)
+CONNECT_FROM_TERMINAL= sh garlic.sh connect 192.168.1.50:8080   (no address: a model program on this computer)
+SHOW_THIS_GUIDE      = sh garlic.sh guide
+ASK_A_QUESTION       = sh garlic.sh ask "your question"
+ASK_WITH_CONSOLES    = sh garlic.sh ask --consoles "your question"
+ASK_WITH_CALCULATOR  = sh garlic.sh ask --modules "your question"
+ASK_WITH_WIKIPEDIA   = sh garlic.sh ask --wiki "your question"
+QUEUE_A_QUESTION     = sh garlic.sh add qa --prompt "your question"
+WORK_THROUGH_QUEUE   = sh garlic.sh run
+LIST_JOBS            = sh garlic.sh list
+SHOW_ONE_ANSWER      = sh garlic.sh show JOB_ID     (JOB_ID is the number "list" shows)
+CONSOLE_STATUS       = sh garlic.sh oracle status
+RUN_ONE_INSTRUCTION  = sh garlic.sh oracle --on ps3 exec --op fadds --operands fa=1.0,fb=2.0
+PS3_NOT_REFERENCE    = CR0 of integer dot-instructions, carry of addc/adde/subfc/subfe (use --on x360)
+LIST_TOOLS           = sh garlic.sh tool
+RUN_A_TOOL           = sh garlic.sh tool NAME name=value name=value
+SHOW_A_TOOLS_INPUTS  = sh garlic.sh tool NAME --help-tool
+NUMBER_TO_HEX        = sh garlic.sh tool value_decode mode=float value=1.5 format=f32
+ORIGINAL_XBOX_MATH   = sh garlic.sh tool x87_eval op=div a=1.0 b=3.0 cw_hex=0x027F
+SHOW_SETTINGS        = sh garlic.sh config               (keys are never shown)
+FIND_MODEL_SERVERS   = sh garlic.sh find                 (servers on your home network; follows a moved one)
+SAVE_A_KEY           = sh garlic.sh key                  (asks for it hidden; --server NAME for another server)
+MAKE_A_SHORTCUT      = sh garlic.sh shortcut
+SEE_EACH_MODEL       = the window's Models tab           (each server's current question and last answers)
+SEE_SCHEDULED_JOBS   = the window's Schedules tab        (jobs that run on their own; Stop/Start/Test build now)
+SHOW_LOGS            = sh garlic.sh logs
+TOOL_SERVER_FOR_AI   = sh garlic.sh mcp
+SETTINGS_FILE        = settings.toml in the folder
+KEY_VARIABLE         = GARLIC_QUEUE_API_KEY              (only if your model server uses a key)
+
+
+1. WHAT GARLIC-QUEUE IS
+-----------------------
+- garlic-queue sends questions to an AI model that runs on your own machines.
+- The model can run on a PS4 (Garlic LLM), on this computer (LM Studio, Ollama, llama.cpp) or on another computer.
+- It can answer one question now, or work through a queue of jobs by itself.
+- It can give the model helpers: a calculator, a logic checker, an offline Wikipedia, and real consoles.
+- Optional: it can run single PowerPC instructions on your own PS3 or Xbox 360 and return the exact result bits.
+- Optional: it can run Original Xbox (x86) float math on this computer's x87 unit.
+- It never sends anything to the internet by itself.
+- It never shows or saves your key in its files.
+
+
+2. FIRST-TIME SETUP (do once)
+-----------------------------
+1. Install Python 3.11 or newer from https://www.python.org/downloads/ (Linux: your package manager).
+2. Download garlic-queue and unzip it. Keep the folder somewhere short, such as ~/garlic-queue.
+3. Start a model server:
+   - PS4: open Garlic LLM and press L3 on its chat screen. Its screen then shows an address such as 192.168.1.50:8080.
+   - This computer: open LM Studio, load a model, and switch "Start server" on in its Developer tab.
+4. Open the window:
+       sh garlic.sh
+   Expected: the garlic-queue window opens on the Connect tab.
+5. Connect:
+   - PS4 or another computer: type its address in "On a PS4 or another computer" and press Connect.
+   - This computer: press "Find it on this computer".
+   Expected: "Connected to ..." with the model's name. The window then opens the Ask tab.
+   - No window (a terminal only, or over SSH): the same from a terminal, with your own address:
+       sh garlic.sh connect 192.168.1.50:8080
+     or, for a model program on this computer:
+       sh garlic.sh connect
+     Expected: "Connected to ..." and "Saved in ...".
+   - If it prints "The server wants a key (a password for programs)": do step 6, then connect again.
+6. Only if your model server uses a key (a password for programs): save it once.
+   - In the window: Connect tab, tick "Advanced settings", type the key in the Key box, press "Save key".
+     Expected: "Key saved in ..." The box empties at once.
+   - Or from a terminal (nothing shows while you type the key; that is on purpose):
+       sh garlic.sh key
+     Expected: "Saved the key for the first server in ..."
+   - The key is never shown again.
+   - The key goes into a private file outside the garlic-queue folder. Never into settings.toml.
+   - Then press Connect again (or run the connect command from step 5 again).
+7. Check everything:
+       sh garlic.sh doctor
+   Expected: lines that start with [ ok ] or [note], and the last line "All set."
+8. Optional: a shortcut, so the window opens with a click (Linux: app menu; Windows and macOS: Desktop):
+       sh garlic.sh shortcut
+   Expected: "Made ..." and where to find it.
+
+
+3. ASK A QUESTION
+-----------------
+1. In the window: open the Ask tab, type the question, press Ask.
+2. From a terminal:
+       sh garlic.sh ask "In two sentences, what is a hash table?"
+   Expected: the answer, printed after a short wait. A PS4 can take a minute or more.
+3. Add --modules to let the model use the exact calculator and logic checker.
+4. Add --wiki to let it look things up in the offline Wikipedia (set up first: docs/OFFLINE-WIKIPEDIA.md).
+5. Add --consoles to let it run instructions on your PS3 or Xbox 360 (set up first: section 6).
+6. Small models are bad at arithmetic. For numbers, use --modules or the calculator tool:
+       sh garlic.sh tool calc expression="17*23"
+   Expected: {"expression": "17*23", "value": "391", "hex": "0x187", "exact": true}
+
+
+4. THE QUEUE (hands-off jobs)
+-----------------------------
+Every queued question takes four commands: add, run, list, show.
+Example: queue a question now and read its answer later.
+       sh garlic.sh add qa --prompt "What is 17 times 23?"
+       sh garlic.sh run
+       sh garlic.sh list
+       sh garlic.sh show 1
+   "list" prints each job's number. Use that number with "show". Here the job was number 1.
+The steps one by one:
+1. Add a question to the queue:
+       sh garlic.sh add qa --prompt "your question"
+2. Work through the queue (it resumes where it stopped):
+       sh garlic.sh run
+3. See the jobs, their numbers and their state:
+       sh garlic.sh list
+4. Read one job's answer. Put the job's number from "list" in place of JOB_ID:
+       sh garlic.sh show JOB_ID
+   "add" never prints the answer. The answer is read with "show" once "list" says the job is done.
+5. In the window, the Jobs tab does the same. Press "Start answering" there.
+
+
+5. TOOLS YOU CAN RUN YOURSELF
+-----------------------------
+garlic-queue has small exact tools. AI agents get them through "garlic.sh mcp". You can run them directly.
+1. List them:
+       sh garlic.sh tool
+2. See one tool's inputs:
+       sh garlic.sh tool value_decode --help-tool
+3. Run one. Give each input as name=value:
+       sh garlic.sh tool value_decode mode=float value=1.5 format=f32
+   Expected: {"input": "1.5", "f32": {"bits": "0x3fc00000", ...}}
+4. Inputs that are objects or lists take the same comma form, with no spaces: operands=fa=1.0,fb=2.0 or imm=5,2.
+   JSON works too on Linux, for example operands='{"fa":"1.0"}' or imm='[5,2]'.
+5. Never work out a float's hex bits in your head. Use value_decode, as in step 3.
+   - format=f32 gives single precision (8 hex digits). format=f64 gives double precision (16 hex digits).
+6. Some tools only appear once their part is set up (the console tools need section 6).
+7. Use --profile xbox, x360 or ps3 to see only one console's tools.
+
+
+6. REAL CONSOLES: SET UP THE PS3 OR XBOX 360 ORACLE (optional)
+---------------------------------------------------------------
+The oracle runs one PowerPC instruction on your own console and returns every result bit.
+It is for people who work on PS3 or Xbox 360 decompilation, recompilation or emulators.
+You need:
+- a PS3 with HEN or custom firmware, and webMAN MOD; or an Xbox 360 that starts XeLL;
+- Linux, or WSL 2 on Windows, to build the console programs;
+- the garlic-queue folder on a Linux drive, in a path without spaces, such as ~/garlic-queue.
+Steps for the PS3:
+1. Turn the PS3 on to its main menu (XMB), with webMAN MOD running.
+2. In the window, open the Consoles tab.
+3. Press "Make the PS3 app and install it". The first time, it downloads its tools (a few minutes).
+   Expected: the Details box says each step worked, and the app is installed on the PS3.
+4. On the PS3, start the app "PS3 Math Oracle" from the XMB.
+5. In the window, press "Find my consoles".
+   - It searches only your home network.
+   - It sends your key only to a device that answered as the oracle.
+   Expected: the PS3's light at the top of the window turns green.
+6. Check from a terminal:
+       sh garlic.sh oracle status
+   Expected first line: PlayStation 3: ready at http://192.168.1.60:8080 (PlayStation 3 Cell PPU), with your address.
+Steps for the Xbox 360:
+The 360 must be able to start XeLL. Which way fits yours:
+- RGH or JTAG: it already can. Go to step 6.
+- Peer Pressure (a free soft mod for many 360 S models): console-oracle/README.md, "Xbox 360: first time only".
+- Bad Update (works on every 360, changes nothing permanently): steps 1 to 5. It must be started again every
+  time the 360 is turned on.
+Bad Update, once:
+1. Check the 360's dashboard: Settings > System > Console Settings > System Info. It must say 17559.
+   If it doesn't: Settings > System > Network Settings > Test Xbox Live Connection, and say Yes to the update.
+   No internet on the 360: Microsoft's USB update, https://www.xbox.com/system-update-usb
+2. Download the files listed in console-oracle/x360/badupdate/ABOUT.md, each from its own page, into that
+   folder as downloaded. Nothing else.
+3. Format a USB stick on the 360: Settings > System > Storage, pick the stick, press Y, Format.
+4. Plug the stick into this computer. Consoles tab, page 1: pick it as "USB stick". Tick "360 E" if it is one.
+5. Page 2: press "Or first: make the Bad Update stick".
+   Expected: the Details box lists what it copied and anything missing. Nothing on the stick is deleted.
+Every 360 type:
+6. Page 2: press "Make the 360 program and put it on the stick". The first time it gets the 360 tools
+   (30 to 90 minutes, once).
+   Expected: "xenon.elf" is on the stick.
+7. Put the stick in the 360, with a network cable in. Start XeLL:
+   - RGH or JTAG: power on the way your XeLL setup says (often with the eject button);
+   - Peer Pressure: turn the 360 on with the eject button;
+   - Bad Update: start the Rock Band Blitz demo from an offline profile and wait. XeLL Launch starts by itself
+     (if it doesn't, open XeLL Launch yourself).
+   Expected: the TV shows the oracle's address.
+8. Press "Find my consoles", then check with:
+       sh garlic.sh oracle status
+   Expected: a line "Xbox 360: ready at http://192.168.1.20:8080 ...", with your address.
+Whenever the oracle's instruction table changes (a new garlic-queue version can do this), the console app is out of date.
+The PC then refuses to send instructions and says the console "runs table ...".
+Fix: install the app again. Opening or restarting the old app does not fix it.
+- PS3: press "Make the PS3 app and install it" again (step 3), start the app on the PS3, press "Find my consoles".
+- Xbox 360: press "Make the 360 program and put it on the stick" again, start XeLL, press "Find my consoles".
+
+
+7. RUN ONE INSTRUCTION ON A CONSOLE
+-----------------------------------
+1. Choose the console: --on ps3 or --on x360.
+2. Name the instruction: --op fadds, --op fmadds, --op vaddfp, and so on.
+3. Give the input registers in --operands as register=value pairs, joined by commas, with no spaces:
+       --operands fa=1.5,fc=2,fb=0.25
+   - float registers: fa, fb, fc;
+   - integer registers: ra, rb, rc;
+   - vector registers: va, vb, vc.
+   This form works the same in a Linux terminal, Windows PowerShell and Windows cmd.
+4. Float values can be plain decimal numbers, such as 1.5.
+5. For exact bits (NaN, denormals, edge cases), write hex with 0x: 8 digits for a single, 16 for a double.
+6. Vector values are 32 hex digits.
+7. Hex without 0x is refused (HTTP 400).
+8. Example, 1.5 times 2 plus 0.25 in single precision:
+       sh garlic.sh oracle --on ps3 exec --op fmadds --operands fa=1.5,fc=2,fb=0.25
+   Windows:
+       .\garlic.bat oracle --on ps3 exec --op fmadds --operands fa=1.5,fc=2,fb=0.25
+   Expected: JSON with "fd": "0x400a000000000000" and "fd_value": "3.25".
+9. Read the answer:
+   - fd is the float result, always as the 64-bit register (a single result is shown widened to double);
+   - fd_value is fd as a number;
+   - rd is the integer result;
+   - vd is the vector result, and vd_f32 its four floats;
+   - cr, xer, fpscr and vscr are the status registers.
+10. An instruction with an immediate (a fixed number inside the instruction, such as vsldoi's shift) takes --imm.
+    --imm is separate from --operands. Example, vsldoi with the immediate 4:
+       sh garlic.sh oracle --on ps3 exec --op vsldoi --operands va=000102030405060708090a0b0c0d0e0f,vb=101112131415161718191a1b1c1d1e1f --imm 4
+    Expected: "vd": "0405060708090a0b0c0d0e0f10111213".
+    Two immediates: --imm 5,2.
+11. Many cases at once: "oracle --on ps3 record --op 'v*' --cases 500 --out cases.jsonl".
+12. Both consoles on the same inputs: "oracle compare --op 'f*' --cases 500".
+13. --operands also takes JSON, such as '{"fa":"1.0","fb":"2.0"}' on Linux.
+    In Windows PowerShell each double quote inside JSON must be written \", so use the register=value form there.
+14. The PS3 and the Xbox 360 share the normal PowerPC, FPU and AltiVec instructions.
+15. Instructions whose names end in 128 (VMX128) exist only on the Xbox 360. Use --on x360 for them.
+16. The PS3 runs the app in 64-bit mode. Xbox 360 games use 32-bit-mode CR0 and carry (worked out from the low
+    32 bits). So the PS3 is NOT the reference for:
+    - CR0 (in cr) after an integer instruction whose name ends in a dot: add., and., or., rlwinm., and so on;
+    - the carry (CA in xer) of addc, adde, subfc, subfe, addic, subfic, addme, addze, subfme and subfze.
+    Check those two on the Xbox 360 (--on x360). The PS3's other results are the same as the 360's. The answer
+    says so itself: a "note:" line after the JSON, and a NOTE line in what the model is given.
+
+
+8. ORIGINAL XBOX MATH (x86, x87)
+--------------------------------
+1. The Original Xbox is not a PowerPC console. Never use the PS3 or the Xbox 360 for its math.
+2. Use x87_eval. It runs on this computer's own x87 unit (an x86 or x86-64 PC is needed):
+       sh garlic.sh tool x87_eval op=div a=1.0 b=3.0 cw_hex=0x027F
+   Expected: {"op": "div", ..., "hex": "0x3fd5555555555555", ..., "flags": "inexact"}
+3. Operations: add, sub, mul, div, sqrt, sin, cos, atan2, fstps, fistp, fistpll.
+4. cw_hex is the x87 control word:
+   - 0x027F: Original Xbox games (53-bit precision, round to nearest);
+   - 0x007F: 24-bit precision (1/3 gives 0x3fd5555560000000);
+   - 0x037F: 64-bit precision;
+   - 0x0E7F: chop, as MSVC uses for (int) casts.
+5. Inputs are decimal numbers, or hex with 0x and 8, 16 or 20 digits (loaded as 32, 64 or 80 bits).
+6. Add, subtract, multiply, divide and square root match the Xbox exactly.
+7. sin, cos and atan2 can differ from the Xbox's Intel Pentium III in the last bits. The answer says so.
+8. AI agents: "sh garlic.sh mcp --profile xbox" lists only the Original Xbox's console tools (no PS3 or 360 ones).
+
+
+9. LET AN AI AGENT USE GARLIC-QUEUE (optional)
+----------------------------------------------
+1. Agent apps such as Cline or LM Studio can add garlic-queue as an MCP server.
+2. The command for the agent app is: sh garlic.sh mcp   (Windows: the full path to garlic.bat, then mcp)
+3. The agent then gets ask_model, add_question, the tools from section 5, and the console tools once set up.
+4. Details: docs/LOCAL-LLMS.md, section 8.1.
+
+
+10. WHERE THINGS ARE
+--------------------
+- settings.toml: your settings (in the folder).
+- data/: jobs, answers, the tally and the logs (in the folder).
+- data/logs/: the logs. "sh garlic.sh logs" shows where.
+- console-oracle/: the console oracle program and its own README.
+- modules/: your own modules (private, like your settings).
+- README.md: the full manual. docs/START-HERE.md: first-time setup with every click.
+
+
+11. SAFETY RULES
+----------------
+- garlic-queue never shows or prints a key, and never writes one into settings.toml or the garlic-queue folder.
+- A key you save (section 2, step 6) goes into a private file in your own settings folder.
+- Never paste a key into a question, a file or a chat.
+- The console search stays on your home network.
+- Anything that changes a console asks first.
+- AI can be wrong while sounding sure. Check anything important, for example with a tool from section 5.
+
+
+12. IF SOMETHING FAILS
+----------------------
+- "Python 3.11 or newer ... wasn't found": install Python (section 2, step 1), then open a new terminal.
+- "Permission denied" on ./garlic.sh: type sh garlic.sh instead.
+- The window doesn't open on Linux ("needs Tkinter"): install python3-tk with your package manager.
+- doctor prints [FAIL]: read that line. It names what is missing. Fix it, then run doctor again.
+- "No answer" or "can't reach the server": check the model server is running (section 2, step 3) and the address.
+- "the key is missing or wrong" or HTTP 401: save the right key (section 2, step 6). For another server:
+  sh garlic.sh key --server NAME
+- A server's line says "not paired": its key file isn't on this computer yet. Do section 13, steps 3 and 6.
+- find says a planned server's key works but "lists other models": put the model name it shows in that server's
+  model line in settings.toml, then run "sh garlic.sh find" again.
+- "model_loading": the model is still loading. Wait a minute and ask again.
+- A line saying a server "is off": that server isn't answering. Questions go to your other servers meanwhile.
+- A server on another computer stopped answering after a restart: run "sh garlic.sh find". It finds the server's
+  new address on your home network and saves it.
+- "settings problem": run "sh garlic.sh setup" and connect again, or "sh garlic.sh init --force" for fresh settings.
+- oracle status doesn't say "ready": start the oracle app on the console, then press "Find my consoles".
+- "no address for PlayStation 3": the PS3 isn't set up in this folder yet. Do section 6.
+- "runs table ...": the console's app is older than this garlic-queue. Install it again: press
+  "Make the PS3 app and install it" (or "Make the 360 program and put it on the stick") again. Restarting the old app does not help.
+- HTTP 400 from an instruction: a hex value is missing its 0x. Write 0x... or a decimal number.
+- "--operands: give JSON or register=value pairs": write them as fa=1.5,fb=2 with no spaces.
+- "closed connection without response": another program was using the console app. Try again.
+- "unknown tool" or "no tool called ...": run "sh garlic.sh tool" to see the names. Console tools need section 6.
+- x87_eval is missing: it needs an x86 or x86-64 computer and a C compiler (gcc or clang) the first time.
+- Anything else: run "sh garlic.sh logs --report" and read the report it writes. It never contains a key.
+
+
+13. MORE MODEL SERVERS: ANOTHER PC OR A LAPTOP (optional)
+---------------------------------------------------------
+Two or more computers answer more questions at once. Each question goes to a free one; one that is off is skipped.
+You need: a Windows PC with an NVIDIA graphics card (6 GB or more) on the same home network.
+On the Windows PC:
+1. Copy the folder windows-llm-server (in the garlic-queue folder) to the PC, for example to C:\Users\you\llm-suite.
+   Not into OneDrive, Desktop or Documents.
+2. Double-click SETUP.bat. Wait for the downloads. Click Yes when Windows asks.
+3. At the end, a folder window opens with the file api.key selected. Copy api.key to a USB stick.
+4. Double-click START.bat. Leave its window open while you want the model on. Closing it turns the model off.
+   START.bat prints the model's name. Write it down for step 5.
+   A laptop must be plugged in: START.bat stops the model on battery. When the laptop gets hot (76 C) it slows
+   the model down by itself, and at 82 C it stops it until it cools. garlic-queue then asks the other servers.
+On this computer:
+5. Add the server to settings.toml (in the garlic-queue folder). Open it with a text editor and add at the end,
+   with your own name in place of laptop (letters, digits, - and _). Don't change the lines already there:
+       [servers.laptop]
+       enabled = false
+       model = "qwen3.5-9b"
+       health_path = "/health"
+       thermal_path = "/thermal.json"
+       timeout_seconds = 900
+       retries = 1
+   Use the model name START.bat prints. Save the file.
+   thermal_path lets garlic-queue read the laptop's heat: a hot laptop is asked last, a stopped one not at all.
+   START.bat makes that heat report by itself. A PC that doesn't make one is treated as cool; nothing breaks.
+   A heat report that stops changing for 30 seconds is ignored. A laptop with its heat guard off is asked last.
+   retries = 1 sends a question once more if the connection drops.
+6. Save its key from the USB stick (put your stick's path in place of the example):
+       sh garlic.sh key --server laptop --from-file /media/you/USB/api.key
+   Expected: "Saved the key for server laptop in ..." Then delete api.key from the USB stick.
+7. Pair it: press "Find my consoles" on the Consoles tab, or run:
+       sh garlic.sh find
+   Expected: "[OK] Server laptop: its key works on the server at http://192.168.1.60:8080. Saved and switched on."
+   (with the PC's own address, which you never type)
+   Nobody types the PC's address: the server that accepts its key is it.
+   If it says "not found": check that START.bat's window is open on the PC, that both computers are on the same
+   home network, and that the PC is plugged in. Then run find again.
+8. Check: its line at the top of the window turns green and says "ready".
+9. If the PC gets a new address later, run "sh garlic.sh find" again. It follows the server by its key.
+10. If its key was ever shown anywhere: on the PC double-click ROTATE-KEY.bat, restart START.bat, then repeat
+    step 6 with the new api.key. No find is needed: the address stays the same.
+11. Small models get exact math wrong more often. For numbers use the tools (section 5) or the consoles (section 7).
+
+
+14. SEE WHAT EACH MODEL IS DOING (the Models tab)
+------------------------------------------------
+1. Open the Models tab, or click a server's line at the top of the window.
+2. Each server has a panel:
+   - its state: ready, answering, off, cooling (a hot laptop that stopped; questions go to the others),
+     not paired (no key here yet) or not set up yet (enabled = false);
+   - for a laptop with thermal_path: its temperature, and "slowing to stay cool" when it holds back;
+   - "Answering for ...": the question it works on now, who sent it, and for how long;
+   - its last 8 questions, with the start of each answer (or what went wrong) and how long it took.
+3. It shows questions from every program that shares the servers: the window, the queue, "garlic.sh ask",
+   scripts and agent apps.
+4. Only the start of each question and answer is kept. Keys are never shown.
+5. The counts ("answered 41 questions") are on each server's line at the top.
+
+
+15. WATCH A JOB THAT RUNS ON ITS OWN (the Schedules tab)
+-------------------------------------------------------
+A job that runs by itself (for example a nightly job that sends work to your model servers) can show up in the
+window, with a Stop button. The job must write a small status file. docs/JOB-STATUS.md says what goes in it and has
+a short Python example.
+1. In the window, open the Schedules tab.
+2. Press "Add a status file..." and pick the job's status.json. garlic-queue saves it in settings.toml as
+   status_files. Several jobs: add each one.
+3. Each job has a panel:
+   - a dot and its state: running, idle, waiting, paused, stopped or error, and why;
+   - "not updating" when the file is old: the job may have stopped without saying so;
+   - what it works on now, the step, the server, and for how long;
+   - done, passed, failed and left, with the pass rate, and the same per group (per game, per folder) with an estimate
+     of when it finishes;
+   - the pass rate per day and per server for the last 7 days;
+   - the last 10 failures with their reasons;
+   - items waiting, free disk space, the schedule and the next run;
+   - each server's state and temperature (from garlic-queue, the same as the Models tab);
+   - the first 60 lines of the job's latest summary. "Open summary" opens the whole file.
+4. Stop: creates the job's stop file in the job's folder. The job sees it and stops after its current step.
+   The stop file always wins: while it is there, nothing else runs.
+5. Start: removes that file, so the job carries on (usually at its next scheduled run; each job decides).
+6. Test build now (the big button): asks the job for a test build. The window only makes the job's request file;
+   the job runs its own test, in its own sandbox, and the panel shows "running", then "passed" or "failed",
+   how long it took and where its log is. "Withdraw request" takes the request back if the job hasn't started it.
+   The button is off, and the panel says why, when: the job is stopped or paused, its status file isn't updating,
+   a request is waiting or a test is running, or you pressed it less than a minute ago.
+   A job without a test build says "takes no test build requests".
+7. The window never runs a command and never deletes anything but the stop file and its own test request.
+8. The panel refreshes every 5 seconds.

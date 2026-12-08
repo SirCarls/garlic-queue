@@ -3,6 +3,8 @@ garlic-queue.toml
 /settings.toml
 /data/
 /wiki/
+/libs/
+/modules/
 /panels/
 /RELEASE/
 garlic-queue-data/

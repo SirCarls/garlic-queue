@@ -48,6 +48,11 @@
 #define MAX_CONN   4
 #define REQ_CAP    (ORACLE_MAX_BATCH * ORACLE_REC_SIZE + 4096)
 #define IDLE_POLLS 20 /* tcp_poll every ~0.5 s: about 10 s without progress */
+/* After a whole reply is queued, wait up to this many polls (~0.5 s each) for the PC to close first, like the PS3
+ * app since 2026-12-08: the side that closes first keeps the connection in TIME_WAIT. lwIP recycles its oldest
+ * TIME_WAIT connection when it runs short, so this matters less here than on the PS3, but it keeps both consoles
+ * the same, and a slot waiting like this is given to a new connection at once (on_accept). [console-oracles] */
+#define CLOSE_WAIT_POLLS 1
 
 typedef struct {
     int used;
@@ -55,6 +60,7 @@ typedef struct {
     uint32_t peer;       /* remote IPv4, host order */
     size_t len;          /* request bytes received */
     int replying;
+    int closing;         /* reply fully queued, waiting for the PC to close first */
     int polls;
     char hdr[384];
     size_t hdr_len, hdr_sent;
@@ -141,7 +147,10 @@ static void send_more(conn_t *c) {
         if (c->hdr_sent < c->hdr_len) c->hdr_sent += n; else c->out_sent += n;
     }
     tcp_output(pcb);
-    if (c->hdr_sent == c->hdr_len && c->out_sent == c->out_len) conn_close(c); /* lwIP sends what is queued, then FIN */
+    if (c->hdr_sent == c->hdr_len && c->out_sent == c->out_len && !c->closing) {
+        c->closing = 1; /* lwIP sends what is queued; we close (FIN) when the PC has, or at the poll after next */
+        c->polls = 0;
+    }
 }
 
 static void reply(conn_t *c, int status, const char *ctype, const void *body, size_t len) {
@@ -209,7 +218,7 @@ static void handle_request(conn_t *c, char *head, uint8_t *body, size_t body_len
         snprintf(s, sizeof(s),
             "{\"ip\":\"%s\",\"port\":%d,\"running\":%s,\"requests\":%u,\"blocked\":%u,\"oracle_calls\":%u,"
             "\"endian\":\"big\",\"arch\":\"Xenon PPU + VMX128\",\"model\":\"%s\",\"last_status\":\"%s\","
-            "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u}}",
+            "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u,\"sweep_masks\":true}}",
             ipbuf, DEFAULT_PORT, listen_pcb ? "true" : "false", req_count, blocked_count, oracle_count, model_txt, last_status,
             oracle_target, oracle_table_hash, oracle_num_ops);
         reply_json(c, 200, s);
@@ -219,6 +228,7 @@ static void handle_request(conn_t *c, char *head, uint8_t *body, size_t body_len
     if (oracle_route(head, body, body_len, &r)) {
         oracle_count++;
         snprintf(last_status, sizeof(last_status), "%s -> %d (%u bytes)",
+                 strncmp(head, "POST /exec-mem", 14) == 0 ? "exec-mem" :
                  strncmp(head, "POST /exec-bin", 14) == 0 ? "exec-bin" : strncmp(head, "POST /exec", 10) == 0 ? "exec" :
                  strncmp(head, "POST /sweep", 11) == 0 ? "sweep" : "ops",
                  r.status, (unsigned)r.len);
@@ -296,13 +306,21 @@ static void on_err(void *arg, err_t err) {
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
     conn_t *c = (conn_t *)arg;
     if (!c) { tcp_abort(pcb); return ERR_ABRT; }
+    if (c->closing) {
+        if (++c->polls > CLOSE_WAIT_POLLS) {
+            aborted_in_cb = 0;
+            conn_close(c); /* the PC kept its side open: close anyway, as before */
+            return aborted_in_cb ? ERR_ABRT : ERR_OK;
+        }
+        return ERR_OK;
+    }
     if (c->replying) {
         /* A reply that couldn't be queued (no buffer memory, nothing in flight to trigger on_sent)
          * is retried here, every half second. */
         aborted_in_cb = 0;
         send_more(c);
         if (aborted_in_cb) return ERR_ABRT;
-        if (!c->used) return ERR_OK; /* everything queued; the connection is closing */
+        if (c->closing) return ERR_OK; /* everything queued; now waiting for the PC to close */
     }
     if (++c->polls > IDLE_POLLS) {
         tcp_arg(pcb, NULL);
@@ -319,8 +337,18 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     tcp_accepted(listen_pcb);
     uint32_t peer = ntohl(pcb->remote_ip.addr);
     conn_t *c = NULL;
-    for (int i = 0; i < MAX_CONN; i++) if (!conns[i].used) { c = &conns[i]; break; }
     int ok = oracle_peer_allowed(peer, ntohl(netif.ip_addr.addr), ntohl(netif.netmask.addr));
+    for (int i = 0; i < MAX_CONN; i++) if (!conns[i].used) { c = &conns[i]; break; }
+    if (ok && !c) {
+        /* Every slot busy: take one that only waits for its PC to close (its reply is already queued). */
+        for (int i = 0; i < MAX_CONN; i++)
+            if (conns[i].used && conns[i].closing) {
+                conn_close(&conns[i]); /* closes that other connection; this callback's pcb is untouched */
+                aborted_in_cb = 0;
+                c = &conns[i];
+                break;
+            }
+    }
     if (!ok || !c) {
         if (!ok) blocked_count++;
         tcp_abort(pcb);
@@ -331,6 +359,7 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     c->peer = peer;
     c->len = 0;
     c->replying = 0;
+    c->closing = 0;
     c->polls = 0;
     c->hdr_len = c->hdr_sent = c->out_len = c->out_sent = 0;
     tcp_arg(pcb, c);
@@ -511,17 +540,13 @@ static void bt_poll(void) {
 /* ------------------------------------------------------------------- panel */
 
 static tvui_t ui;
-static int show_key, usb_ok, got_input;
+static int usb_ok, got_input;
 static char test_msg[TVUI_LINE_LEN];
 static uint32_t test_color;
-enum { B_SERVER, B_KEY, B_SELFTEST, B_SPEED, B_REBOOT, B_POWER };
+enum { B_SERVER, B_SELFTEST, B_SPEED, B_REBOOT, B_POWER };
 
 static void update_panel(void) {
     uint32_t ip = ntohl(netif.ip_addr.addr);
-    size_t klen = strlen(DEFAULT_API_KEY);
-    char key_txt[80] = "****";
-    if (show_key) snprintf(key_txt, sizeof(key_txt), "%s", DEFAULT_API_KEY);
-    else if (klen >= 6) snprintf(key_txt, sizeof(key_txt), "%.4s...%s  (K shows it)", DEFAULT_API_KEY, &DEFAULT_API_KEY[klen - 2]);
     int i = 0;
     if (ip)
         tvui_set_line(&ui, i++, TVUI_CYAN, "Open on your PC : http://%u.%u.%u.%u:%d/", ip >> 24, (ip >> 16) & 255,
@@ -531,7 +556,8 @@ static void update_panel(void) {
     tvui_set_line(&ui, i++, listen_pcb ? TVUI_GREEN : TVUI_RED, "Server         : %s%s%s",
                   listen_pcb ? "running (your subnet only, key required)" : "stopped",
                   server_msg[0] ? " - " : "", server_msg);
-    tvui_set_line(&ui, i++, show_key ? TVUI_YELLOW : TVUI_TEXT, "Key            : %s", key_txt);
+    /* The key is never put on the TV, not even in part: the screen may be filmed or streamed. */
+    tvui_set_line(&ui, i++, TVUI_TEXT, "Key            : built into the app, never shown on screen");
     tvui_set_line(&ui, i++, TVUI_TEXT, "Console        : %s", model_txt);
     tvui_set_line(&ui, i++, TVUI_TEXT, "Instructions   : %u (table %.12s)", oracle_num_ops, oracle_table_hash);
     tvui_set_line(&ui, i++, TVUI_TEXT, "Requests       : %u   instructions run: %u   refused: %u", req_count, oracle_count, blocked_count);
@@ -551,7 +577,6 @@ static void update_panel(void) {
     tvui_set_line(&ui, i++, TVUI_MUTED, "System         : %s", log_line[0] ? log_line : "-");
     ui.nlines = i;
     tvui_set_label(&ui, B_SERVER, listen_pcb ? "Stop server" : "Start server");
-    tvui_set_label(&ui, B_KEY, show_key ? "Hide key" : "Show key");
     if (test_msg[0]) tvui_set_note(&ui, test_color, "%s", test_msg);
     else if (!usb_ok) tvui_set_note(&ui, TVUI_YELLOW, "USB did not start: no pad, keyboard or mouse. The web page still works.");
 }
@@ -559,7 +584,6 @@ static void update_panel(void) {
 static void do_action(int id) {
     switch (id) {
     case B_SERVER: if (listen_pcb) stop_server(); else start_server(); break;
-    case B_KEY: show_key = !show_key; break;
     case B_SELFTEST: test_color = oracle_selftest(test_msg, sizeof(test_msg)) ? TVUI_GREEN : TVUI_RED; break;
     case B_SPEED: oracle_speedtest(test_msg, sizeof(test_msg)); test_color = TVUI_CYAN; break;
     case B_REBOOT: xenon_smc_power_reboot(); break;
@@ -667,7 +691,6 @@ int main(void) {
     tvui_init(&ui, "Xbox 360 instruction oracle");
     ui.help = "Move: D-pad/arrows   Press: A/Enter   Cancel: B/Esc";
     tvui_add_button(&ui, "Stop server", 's', 0);
-    tvui_add_button(&ui, "Show key", 'k', 0);
     tvui_add_button(&ui, "Self-test", 't', 0);
     tvui_add_button(&ui, "Speed test", 'm', 0);
     tvui_add_button(&ui, "Reboot", 'r', 1);

@@ -12,10 +12,12 @@ Where things come from:
   the oracle's builder. Keys are only handed to the oracle's client in its environment: never on a command line,
   never printed, never written anywhere, and wiped from any output shown.
 """
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -24,15 +26,41 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import logs
+from . import console_use, logs
 
 CLIENT = Path("tools") / "oracle_client.py"
 BUILDER_CONFIG = "builder_config.json"
 KEY_ENV = {"ps3": "PS3_API_KEY", "x360": "X360_API_KEY"}
 NAMES = {"ps3": "PlayStation 3", "x360": "Xbox 360"}
+
+# Results that depend on the processor's mode (Power ISA Book I): in 32-bit mode CR0 compares the low word of the
+# result and the carry comes out of bit 32; in 64-bit mode both use the whole register. The PS3 runs the oracle app in
+# 64-bit mode and Xbox 360 games depend on the 32-bit-mode values, so for these the PS3 is not the reference
+# (2026-12-08; the SDK changes built on the PS3's answers for them were withdrawn). The shifts' carry (sraw, srawi,
+# srad) is the same in both modes.
+MODE_DEPENDENT_CARRY = {"addc", "adde", "subfc", "subfe", "addic", "subfic", "addme", "addze", "subfme", "subfze"}
+
+
+def mode_note(which, op_name):
+    """A warning for a PS3 answer the Xbox 360's mode would give differently, or "". which: "ps3" or "x360"."""
+    if which != "ps3" or not op_name or op_name.startswith(("v", "f")):
+        return ""
+    base = op_name[:-2] if op_name.endswith("o.") else op_name.rstrip(".")
+    base = base[:-1] if base.endswith("o") and base[:-1] in MODE_DEPENDENT_CARRY else base
+    parts = []
+    if op_name.endswith("."):
+        parts.append("CR0")
+    if base in MODE_DEPENDENT_CARRY:
+        parts.append("the carry (XER CA)")
+    if not parts:
+        return ""
+    return (f"PS3 not authoritative for {' and '.join(parts)} of {op_name}: the PS3 runs in 64-bit mode, while Xbox "
+            "360 games use 32-bit-mode CR0 and carry (from the low 32 bits). Check those on the Xbox 360 "
+            "(--on x360); the other results are the same.")
 _PRIVATE = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 # How long each kind of request may take, in seconds.
-TIMEOUTS = {"selftest": 180, "exec": 60, "record": 900, "compare": 900, "compare-all": 1800, "sweep": 3600}
+TIMEOUTS = {"selftest": 180, "exec": 60, "record": 900, "compare": 900, "compare-all": 1800, "sweep": 3600,
+            "replay": 900}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -151,6 +179,146 @@ def probe(console, key="", opener=None, timeout=3):
     return f"{label}: ready at {console['url']}" + (f" ({board})" if board else "")
 
 
+# --------------------------------------------------------------------------- the online lights
+# One word per console for the window's lights. The same states as the oracle builder's console_status, so the
+# window shows the same thing whether or not the builder is loaded (on Windows and macOS it never is).
+#   online     answered with the right key and runs this oracle's instruction table
+#   rebuild    answered, but runs an older program: build and install again
+#   wrong-key  answered, refused the key        locked   refused too many wrong keys, waits a while
+#   no-key     answered, but no key is known    offline  didn't answer
+#   unset      no address yet                   unused   not ticked on the Consoles tab
+#   busy       didn't answer in time, but its oracle port takes connections: working for another program
+#   app-closed the oracle port is shut, the console's own page (webMAN MOD) answers: on, oracle app not open
+_TABLE_MODULES = {}
+
+
+def ops_table(settings):
+    """The oracle's instruction table module (its oracle/ops_table.py), or None when there isn't one this version can
+    load. Loaded once per file version, and without leaving cache files in the oracle's folder."""
+    folder = oracle_folder(settings)
+    path = folder / "oracle" / "ops_table.py" if folder else None
+    try:
+        stamp = (str(path), path.stat().st_mtime_ns) if path else None
+    except OSError:
+        return None
+    if stamp is None:
+        return None
+    if stamp not in _TABLE_MODULES:
+        import importlib.util
+        try:
+            name = f"garlic_queue_oracle_ops_table_{len(_TABLE_MODULES)}"
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            writing = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True       # leave no cache files in the oracle's folder
+            sys.modules[name] = module           # its dataclasses look themselves up there while loading
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+            finally:
+                sys.dont_write_bytecode = writing
+            module.table("ps3")                  # the calls garlic-queue relies on must be there
+            module.table_hash(module.table("ps3"))
+            _TABLE_MODULES[stamp] = module
+        except Exception:  # noqa: BLE001 - an oracle copy this version doesn't know
+            _TABLE_MODULES[stamp] = None
+    return _TABLE_MODULES[stamp]
+
+
+def table_hash(settings, which):
+    """The instruction-table identity the console's program must report (the oracle's oracle/ops_table.py), or None
+    when it can't be worked out (then a console that answers counts as online)."""
+    module = ops_table(settings)
+    try:
+        return module.table_hash(module.table(which)) if module else None
+    except Exception:  # noqa: BLE001 - an oracle copy this version doesn't know: don't judge its table
+        return None
+
+
+def console_ident(settings, which, environ=None):
+    """What a status check depends on: the address and a fingerprint of the key (never the key), or None when the
+    console has no usable address. A refused key isn't sent again until this changes."""
+    found = consoles(settings, environ).get(which)
+    if not found or not found["url"]:
+        return None
+    key = _keys(settings, environ).get(which, "")
+    return found["url"], hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else ""
+
+
+def _port_open(host, port, timeout=1.5):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def why_silent(host, port, port_open=None):
+    """Why a console with an address didn't answer its status check in time, from at most two plain connection
+    tries (nothing is sent, so no key goes anywhere): "busy" when its oracle port still takes connections (the
+    oracle serves one program at a time, e.g. a math feed, so it's on and fine), "app-closed" when that port is
+    shut but the console's own web page answers (webMAN MOD on port 80: the console is on, the oracle app isn't
+    open), else "offline". Owner 12-08: "the app still isn't showing when the ps3 ... is connected": a busy PS3
+    used to show as offline. A loopback address (a USB-link bridge on this PC) is always "offline": the bridge
+    answering says nothing about the console behind it."""
+    port_open = port_open or _port_open
+    try:
+        address, port = ipaddress.IPv4Address(str(host)), int(port)
+    except ValueError:
+        return "offline"
+    if address.is_loopback or not address.is_private:
+        return "offline"
+    if port_open(str(address), port):
+        return "busy"
+    if port != 80 and port_open(str(address), 80):
+        return "app-closed"
+    return "offline"
+
+
+def console_status(settings, which, environ=None, opener=None, timeout=2, port_open=None):
+    """{"state": one of the words above, "model": the board it reports when online}. Sends the key only to a
+    private-network address, with no proxy and no redirects."""
+    found = consoles(settings, environ).get(which)
+    if not found or not found["url"]:
+        return {"state": "unset"}
+    opener = opener or _OPENER.open
+    key = _keys(settings, environ).get(which, "")
+    try:
+        if not key:
+            with opener(urllib.request.Request(found["url"] + "/", method="GET"), timeout=timeout) as r:
+                r.read(256)
+            return {"state": "no-key"}
+        req = urllib.request.Request(found["url"] + "/api/status", headers={"X-API-Key": key}, method="GET")
+        with opener(req, timeout=timeout) as r:
+            status = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return {"state": {401: "wrong-key", 403: "wrong-key", 429: "locked"}.get(e.code, f"http-{e.code}")}
+    except Exception:  # noqa: BLE001 - any other failure means "not answering right now": say why if we can
+        parts = urllib.parse.urlsplit(found["url"])
+        return {"state": why_silent(parts.hostname or "", parts.port or 80, port_open=port_open)}
+    if not isinstance(status, dict):
+        return {"state": "offline"}
+    want = table_hash(settings, which)
+    got = (status.get("oracle") or {}).get("hash") if isinstance(status.get("oracle"), dict) else None
+    return {"state": "online" if want is None or got == want else "rebuild",
+            "model": str(status.get("model") or status.get("board") or "")[:60]}
+
+
+# Short words and a color level for each state: ok (green), warn (amber), bad (red), idle (grey).
+LIGHT = {"online": ("ok", "online"), "rebuild": ("warn", "old app"), "wrong-key": ("warn", "wrong key"),
+         "locked": ("warn", "locked out"), "no-key": ("warn", "no key"), "offline": ("bad", "offline"),
+         "busy": ("ok", "online, busy with another program (it takes turns)"),
+         "app-closed": ("bad", "on, but the oracle app isn't open"),
+         "unset": ("idle", "not set up"), "unused": ("idle", "not used"), "checking": ("idle", "checking")}
+
+
+def light(state):
+    """(level, short words) for a state; an unexpected HTTP answer is a warning."""
+    return LIGHT.get(state, ("warn", "error"))
+
+
 def status_lines(settings, environ=None, opener=None):
     problem = oracle_problem(settings)
     if problem:
@@ -207,7 +375,10 @@ def run_client(settings, command, args=(), on=None, timeout=None, environ=None):
                               timeout=timeout or TIMEOUTS.get(command, 600))
     except subprocess.TimeoutExpired:
         log.warning(f"oracle client {command}: stopped after {timeout or TIMEOUTS.get(command, 600)} s")
+        console_use.record(settings.data_path, command, argv[4:], ok=False)
         return 124, f"the oracle's {command} took longer than {timeout or TIMEOUTS.get(command, 600)} s and was stopped"
+    # The use counts (console_use.json in the data folder): numbers and dates only, never an address or key.
+    console_use.record(settings.data_path, command, argv[4:], ok=done.returncode == 0, table=ops_table(settings))
     output = _scrub((done.stdout + done.stderr).strip(), keys)
     log.info(f"oracle client {command}: exit code {done.returncode}, {time.monotonic() - started:.1f} s")
     (log.warning if done.returncode else log.debug)(f"oracle client {command} output:\n{output[-8000:]}")

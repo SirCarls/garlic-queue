@@ -17,7 +17,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-from . import config, consoles, logs
+from . import config, console_use, consoles, logs
 
 # How the PS3 package travels and where its files end up (README section 9b has the long version).
 PS3_LAYOUT = """\
@@ -72,18 +72,27 @@ def xell_problem(stick):
 
 
 STATUS_TEXT = {
-    "online": "ready", "unset": "no address yet", "offline": "not answering (oracle app not running, or wrong address)",
+    "online": "online and ready", "unset": "no address yet (page 1)",
+    "offline": "not answering (oracle app not running, or wrong address)",
+    "busy": "online, busy with another program right now (a math feed or sweep): it takes turns",
+    "app-closed": "the console is on, but the oracle app isn't open: start it from the console's menu",
     "wrong-key": "refused the key: build and install again", "locked": "locked this PC out after wrong keys: wait",
     "rebuild": "runs an older program: build and install again",
+    "no-key": "answers, but no key is known here: build and install from this PC, or set its key variable",
+    "unused": "not used (ticked off above)",
 }
 
 
-def build(parent, base_settings, settings_file, colors):
+def build(parent, base_settings, settings_file, colors, on_status=None, on_servers_moved=None):
+    """The tab. `on_status(which, status)` (optional) hears each console check, for the window's own lights;
+    `on_servers_moved(names)` (optional, on the window's thread) hears that Find my consoles saved a model server's
+    new address."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    from .gui import scrolled
+    from .gui import scroll_area, scrolled, status_light
 
-    frame = ttk.Frame(parent, padding=14)
+    # The whole tab scrolls when the window is too short for it; the numbered pages scroll inside it too.
+    outer, frame = scroll_area(parent, colors, padding=14)
     ttk.Label(frame, text="Real PS3 and Xbox 360 consoles as instruction checkers (optional)",
               style="Heading.TLabel").pack(anchor="w")
     ttk.Label(frame, wraplength=760, justify="left", style="Muted.TLabel",
@@ -98,14 +107,32 @@ def build(parent, base_settings, settings_file, colors):
     ttk.Label(top, text="Oracle folder").grid(row=0, column=0, sticky="w", padx=(0, 8))
     folder_var = tk.StringVar(master=frame, value=base_settings().oracle_dir)
     ttk.Entry(top, textvariable=folder_var).grid(row=0, column=1, sticky="ew")
-    ttk.Label(top, text="blank = the copy that comes with garlic-queue", style="Muted.TLabel").grid(
-        row=2, column=1, sticky="w")
+    ttk.Label(top, text="blank = the copy that comes with garlic-queue", style="Muted.TLabel", wraplength=300).grid(
+        row=1, column=1, sticky="w")
     use_ps3 = tk.BooleanVar(master=frame, value=True)
     use_360 = tk.BooleanVar(master=frame, value=True)
     status_var = tk.StringVar(master=frame, value="")
     tools_var = tk.StringVar(master=frame, value="")
-    ttk.Label(frame, textvariable=status_var, justify="left").pack(anchor="w", pady=(8, 0))
-    ttk.Label(frame, textvariable=tools_var, style="Muted.TLabel", justify="left").pack(anchor="w", pady=(0, 6))
+    # A light for each console (green online, amber answering but something's wrong, red not answering, grey not
+    # set up or not ticked), with what to do about it next to it.
+    lights_box = ttk.Frame(frame)
+    lights_box.pack(fill="x", pady=(8, 0))
+    lights = {}
+    for which, name in (("ps3", "PlayStation 3"), ("x360", "Xbox 360")):
+        lights[which] = status_light(lights_box, colors, name)
+        lights[which].pack(anchor="w")
+    status_label = ttk.Label(frame, textvariable=status_var, justify="left", wraplength=700)
+    tools_label = ttk.Label(frame, textvariable=tools_var, style="Muted.TLabel", justify="left", wraplength=700)
+    tools_label.pack(anchor="w", pady=(2, 6))
+
+    def say_status(text):
+        """The line under the lights: shown only when there is something to say."""
+        if status_var.get() != text:
+            status_var.set(text)
+        if text and not status_label.winfo_manager():
+            status_label.pack(anchor="w", fill="x", before=tools_label)
+        elif not text and status_label.winfo_manager():
+            status_label.pack_forget()
 
     panes = ttk.PanedWindow(frame, orient="vertical")
     panes.pack(fill="both", expand=True)
@@ -114,14 +141,16 @@ def build(parent, base_settings, settings_file, colors):
     log_holder = ttk.Frame(panes)
     ttk.Label(log_holder, text="Details", style="Heading.TLabel").pack(anchor="w", pady=(6, 2))
     log_box, log = scrolled(log_holder, lambda p: tk.Text(
-        p, height=8, wrap="word", relief="flat", background=colors["panel"], foreground=colors["fg"],
+        p, height=5, wrap="word", relief="flat", background=colors["panel"], foreground=colors["fg"],
         insertbackground=colors["fg"], font=("TkFixedFont", 9), padx=8, pady=6))
     log_box.pack(fill="both", expand=True)
     panes.add(log_holder, weight=2)
     for tag, color in (("pass", colors["accent"]), ("fail", "#e5534b"), ("warn", "#d29922")):
         log.tag_configure(tag, foreground=color)
 
-    state = {"backend": None, "log_index": 0, "paused": {}, "secrets": [], "watch": {}, "busy": False}
+    state = {"backend": None, "log_index": 0, "paused": {}, "secrets": [], "watch": {}, "busy": False,
+             "snapshot": None}
+    wake = threading.Event()         # set to check the consoles now instead of at the next 8 s tick
     lines = queue.Queue()            # lines for the Details box from any thread
     statuses = queue.Queue()         # (console, status) from the status thread
     step_buttons = []                # off while a step runs
@@ -186,6 +215,7 @@ def build(parent, base_settings, settings_file, colors):
         if b:
             b.save_cfg(cfg())
             state["secrets"] = consoles.secrets_in(b.cfg)
+            wake.set()                    # check the consoles with the new settings now
         return b
 
     def use_folder():
@@ -211,12 +241,12 @@ def build(parent, base_settings, settings_file, colors):
     ttk.Button(top, text="Browse", command=browse_folder).grid(row=0, column=2, padx=(6, 0))
     ttk.Button(top, text="Use this folder", command=use_folder).grid(row=0, column=3, padx=(6, 0))
     ticks = ttk.Frame(top)
-    ticks.grid(row=1, column=1, sticky="w", pady=(6, 0))
-    ttk.Label(top, text="Consoles").grid(row=1, column=0, sticky="w", pady=(6, 0))
+    ticks.grid(row=2, column=1, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Label(top, text="Consoles").grid(row=2, column=0, sticky="nw", pady=(6, 0))
+    # One per line, so neither is cut off in a narrow window.
     ttk.Checkbutton(ticks, text="PlayStation 3 (custom firmware or HEN, with webMAN MOD)",
-                    variable=use_ps3).pack(side="left")
-    ttk.Checkbutton(ticks, text="Xbox 360 (any model that can start XeLL)", variable=use_360).pack(side="left",
-                                                                                                  padx=(12, 0))
+                    variable=use_ps3).pack(anchor="w")
+    ttk.Checkbutton(ticks, text="Xbox 360 (any model that can start XeLL)", variable=use_360).pack(anchor="w")
 
     def start(title, work, *, needs_runtime=False, confirm=None):
         """Runs one of the engine's steps. `work(engine, settings_dict)` starts it (the engine runs it in the
@@ -374,8 +404,8 @@ def build(parent, base_settings, settings_file, colors):
         return b
 
     def page(title):
-        p = ttk.Frame(steps, padding=10)
-        steps.add(p, text=title)
+        outer, p = scroll_area(steps, colors, padding=10, height=170)      # scrolls when the window is short
+        steps.add(outer, text=title)
         return p
 
     def box(parent, title):
@@ -384,10 +414,12 @@ def build(parent, base_settings, settings_file, colors):
         ttk.Label(b, text=title, style="Heading.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
         return b
 
-    def row(b, r, caption, widget, note=""):
+    def row(b, r, caption, widget, note="", note_below=False):
         ttk.Label(b, text=caption).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
-        widget.grid(row=r, column=1, sticky="w", pady=2)
-        if note:
+        widget.grid(row=r, column=1, columnspan=2 if note_below else 1, sticky="w", pady=2)
+        if note and note_below:          # a wide widget: its note goes under it, not far off to the right
+            ttk.Label(b, text=note, style="Muted.TLabel").grid(row=r + 1, column=1, columnspan=2, sticky="w")
+        elif note:
             ttk.Label(b, text=note, style="Muted.TLabel").grid(row=r, column=2, sticky="w", padx=(8, 0))
 
     # -------------------------------------------------------------- 1 Settings
@@ -396,19 +428,51 @@ def build(parent, base_settings, settings_file, colors):
     finder.pack(fill="x", pady=(0, 8))
 
     def find():
-        b = save_settings()
-        if not b:
+        # Never a silent button (owner 12-08: "the find my console one seems like it doesn't work anymore"): every
+        # failure, expected or not, is said in Details and kept in console-oracle.log.
+        try:
+            b = save_settings()
+        except Exception as e:  # noqa: BLE001 - say it, don't fail silently
+            show(f"[FAIL] couldn't save the settings before searching: {type(e).__name__}: {e}")
             return
-        show("Searching your own network for running oracles...")
+        if not b:
+            return              # backend() already said why
+        show("Searching your own network for running oracles and model servers...")
 
         def run():
             try:
                 found = b.find_consoles()
             except (ValueError, RuntimeError, OSError) as e:
-                lines.put(f"[FAIL] couldn't search: {e}")
-                return
-            frame.after(0, lambda: found_consoles(found))
+                lines.put(f"[FAIL] couldn't search for consoles: {e}")
+            except Exception as e:  # noqa: BLE001 - an unexpected error used to end the search silently
+                lines.put(f"[FAIL] the console search stopped: {type(e).__name__}: {e}")
+            else:
+                try:
+                    frame.after(0, lambda: found_consoles(found))
+                except (RuntimeError, tk.TclError):
+                    pass        # the window is closing
+            try:
+                find_model_servers()
+            except Exception as e:  # noqa: BLE001
+                lines.put(f"[WARN] the model-server search stopped: {type(e).__name__}: {e}")
         threading.Thread(target=run, daemon=True).start()
+
+    def find_model_servers():
+        """The laptops and other model servers too (garlic_queue/find_servers.py): a set-up server found at a new
+        address is saved; a new one is listed. Its key goes only to servers found, never shown."""
+        from . import config as gq_config, find_servers
+        try:
+            s = gq_config.load(str(settings_file), environ={}) if Path(settings_file).is_file() else base_settings()
+            results, new = find_servers.find(s)
+            moved = find_servers.save_moved(s, results, settings_file) if Path(settings_file).is_file() else []
+        except (ValueError, RuntimeError, OSError) as e:
+            lines.put(f"[WARN] couldn't search for model servers: {e}")
+            return
+        for line in find_servers.report_lines(results, new, saved=bool(moved) or not any(
+                state in ("moved", "paired") for state, _ in results.values())):
+            lines.put(line)
+        if moved and on_servers_moved:
+            frame.after(0, lambda: on_servers_moved(moved))
 
     def found_consoles(found):
         c = state["backend"].cfg
@@ -419,6 +483,9 @@ def build(parent, base_settings, settings_file, colors):
             show("[OK] Found: " + " and ".join(names) + ". Addresses filled in.")
         elif found.get("unknown"):
             show("[WARN] A console answered but refused the key: build and install again (pages 2 and 3).")
+        elif found.get("busy"):
+            show("[WARN] A console answered but was too busy to say which one it is (another program is using it). "
+                 "Press Find my consoles again in a moment.")
         else:
             show("[WARN] No console answered. Start the oracle app on the console (its TV shows its address), and "
                  "keep it on the same network as this PC.")
@@ -443,7 +510,9 @@ def build(parent, base_settings, settings_file, colors):
     ttk.Entry(usb, textvariable=field_var("x360_usb"), width=34).pack(side="left")
     ttk.Button(usb, text="Browse", command=lambda: fields["x360_usb"].set(filedialog.askdirectory(
         parent=frame, initialdir=str(Path.home()), title="The USB stick (FAT32)") or fields["x360_usb"].get())).pack(side="left", padx=(6, 0))
-    row(x360_box, 3, "USB stick", usb, "the stick the 360 starts the program from")
+    row(x360_box, 3, "USB stick", usb, "the stick the 360 starts the program from", note_below=True)
+    row(x360_box, 5, "360 E", ttk.Checkbutton(x360_box, text="This 360 is a 360 E (for the Bad Update stick)",
+                                              variable=field_var("x360_is_e"), onvalue="1", offvalue=""))
 
     def new_keys():
         b = save_settings()
@@ -499,6 +568,23 @@ def build(parent, base_settings, settings_file, colors):
                                     "Go?"))
     step_buttons.append(big360)
     big360.grid(row=2, column=0, sticky="w", pady=(6, 2))
+
+    def badupdate_stick(b, data):
+        # A stock 360 starts XeLL through Bad Update (console-oracle README, "Bad Update"). The oracle's builder
+        # fills the stick from the user's own downloads in x360/badupdate/; an older oracle folder lacks the step.
+        if not hasattr(b, "action_x360_badupdate_usb"):
+            lines.put("[FAIL] This oracle folder is older than the Bad Update stick step. Update the console-oracle "
+                      "folder (it comes with garlic-queue), or make the stick with BadBuilder (README: Bad Update).")
+            return
+        b.action_x360_badupdate_usb(data)
+    ttk.Label(easy360, wraplength=720, justify="left", style="Muted.TLabel",
+              text="A 360 without RGH/JTAG or Peer Pressure: first make the Bad Update stick. Put your downloads in "
+                   "the oracle folder's x360/badupdate/ (its ABOUT.md lists them) and format the stick on the 360. "
+                   "Bad Update has to be started again every time the 360 is turned on.").grid(
+        row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    step_button(easy360, "Or first: make the Bad Update stick (from x360/badupdate/)",
+                lambda: start("Make the Bad Update stick", badupdate_stick)).grid(row=4, column=0, sticky="w",
+                                                                                 pady=(4, 2))
     ttk.Label(p2, text="Doing it step by step instead:", style="Muted.TLabel").pack(anchor="w", pady=(0, 2))
     ttk.Label(p2, style="Muted.TLabel", wraplength=720, justify="left",
               text="Get the tools once, then build. Everything is downloaded into the oracle's folder; nothing is "
@@ -603,35 +689,75 @@ def build(parent, base_settings, settings_file, colors):
                 for inner in w.winfo_children():
                     if isinstance(inner, (ttk.Entry, ttk.Button)):
                         inner.state(["!disabled"] if on else ["disabled"])
-        state["watch"] = {"ps3": use_ps3.get(), "x360": use_360.get()}
+        watch = {"ps3": use_ps3.get(), "x360": use_360.get()}
+        if watch != state["watch"]:
+            state["watch"] = watch
+            wake.set()
     use_ps3.trace_add("write", follow_ticks)
     use_360.trace_add("write", follow_ticks)
 
     # -------------------------------------------------------------- live state
+    def take_snapshot():
+        """What the status thread works from, read here on the window's thread (Tk isn't safe to read from
+        another thread)."""
+        try:
+            settings_now = current_settings()
+        except Exception:  # noqa: BLE001 - a half-typed form: keep the last good one
+            return
+        previous = state["snapshot"]
+        state["snapshot"] = (settings_now, dict(state["watch"]))
+        if previous is None or (previous[0].oracle_dir, previous[1]) != (settings_now.oracle_dir, state["watch"]):
+            wake.set()
+
+    def check_console(settings_now, which, watch):
+        """One console's status, or None when it isn't asked this time (it refused this key already)."""
+        if not watch.get(which):
+            return {"state": "unused"}
+        b = state["backend"]
+        # The builder knows USB links and its own saved settings; without it (Windows, macOS, or not set up
+        # yet) the addresses and keys garlic-queue knows are checked directly. Before anything is saved the
+        # builder holds example addresses, which may be someone else's device on this network: those are
+        # never asked.
+        if b is not None and consoles.builder_saved(settings_now):
+            ident, ask = b.console_ident(which), (lambda: b.console_status(which))
+        else:
+            ident = consoles.console_ident(settings_now, which)
+            ask = (lambda: consoles.console_status(settings_now, which))
+        if ident is not None and state["paused"].get(which) == ident:
+            return None
+        try:
+            st = ask()
+        except Exception:  # noqa: BLE001
+            st = {"state": "offline"}
+        if st.get("state") == "offline" and b is not None and consoles.builder_saved(settings_now):
+            # The builder says "offline" for any missed answer; a busy console (a math feed) or a closed oracle
+            # app is told apart here (consoles.why_silent). Not for a USB link: its bridge is on this PC.
+            try:
+                if not str(b.cfg.get(f"{which}_link", "")).strip() and ident:
+                    st = dict(st, state=consoles.why_silent(ident[0], ident[1]))
+            except Exception:  # noqa: BLE001 - keep "offline"
+                pass
+        if st.get("state") in ("wrong-key", "locked"):
+            state["paused"][which] = ident          # don't knock again with a refused key (it locks this PC out)
+        else:
+            state["paused"].pop(which, None)
+        return st
+
     def status_loop():
-        """Asks each ticked console how it is every 8 s. A console that refused the key isn't asked again with the
-        same settings, so this PC isn't locked out."""
+        """Asks each ticked console how it is every 8 s, or at once after a change."""
         while True:
-            b = state["backend"]
-            # Only once settings are saved: before that the engine holds example addresses, which may be someone
-            # else's device on this network.
-            if b is not None and consoles.builder_saved(current_settings()):
+            snapshot = state["snapshot"]
+            if snapshot is not None:
+                settings_now, watch = snapshot
                 for which in ("ps3", "x360"):
-                    if not state["watch"].get(which):
-                        continue
-                    ident = b.console_ident(which)
-                    if state["paused"].get(which) == ident:
-                        continue
                     try:
-                        st = b.console_status(which)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if st.get("state") in ("wrong-key", "locked"):
-                        state["paused"][which] = ident
-                    else:
-                        state["paused"].pop(which, None)
-                    statuses.put((which, st))
-            time.sleep(8)
+                        st = check_console(settings_now, which, watch)
+                    except Exception:  # noqa: BLE001 - one bad check must never stop the lights for good
+                        st = {"state": "offline"}
+                    if st is not None:
+                        statuses.put((which, st))
+            wake.wait(8)
+            wake.clear()
 
     console_lines = {}
 
@@ -641,6 +767,7 @@ def build(parent, base_settings, settings_file, colors):
                 return
         except Exception:  # noqa: BLE001 - the window closed
             return
+        take_snapshot()
         b = state["backend"]
         while not lines.empty():
             show(lines.get_nowait())
@@ -656,17 +783,24 @@ def build(parent, base_settings, settings_file, colors):
                           + ("   Working... (see Details)" if busy else ""))
         while not statuses.empty():
             which, st = statuses.get_nowait()
-            name = "PS3" if which == "ps3" else "Xbox 360"
-            text = STATUS_TEXT.get(st.get("state"), str(st.get("state")))
+            text = STATUS_TEXT.get(st.get("state"), consoles.light(st.get("state"))[1])
             model = str(st.get("model") or "")
-            console_lines[which] = f"{name}: {text}" + (f" ({model})" if st.get("state") == "online" and model else "")
-        shown = [console_lines[w] for w in ("ps3", "x360") if state["watch"].get(w) and w in console_lines]
+            console_lines[which] = st.get("state")
+            used = console_use.summary(base_settings().data_path, which).split(": ", 1)[1]
+            lights[which].show(st.get("state"), text + (f" ({model})" if st.get("state") == "online" and model
+                                                        else "") + f"   [{used}]")
+            if on_status:
+                try:
+                    on_status(which, st)
+                except Exception:  # noqa: BLE001 - the window's light failing mustn't stop this tab
+                    pass
         if b is None:
             problem = consoles.builder_problem(current_settings())
-            status_var.set(problem and f"Not ready: {problem}" or "")
+            say_status(problem and f"Not ready: {problem}" or "")
+        elif not console_lines and not consoles.builder_saved(current_settings()):
+            say_status("Next: fill in page 1 (or press Find my consoles), then Save.")
         else:
-            status_var.set("   ".join(shown) or ("Checking the consoles..." if consoles.builder_saved(current_settings())
-                                                  else "Next: fill in page 1 (or press Find my consoles), then Save."))
+            say_status("")
         for button in step_buttons:
             button.state(["disabled"] if busy else ["!disabled"])
         if not busy:
@@ -676,6 +810,7 @@ def build(parent, base_settings, settings_file, colors):
     if not consoles.builder_problem(current_settings()):
         backend()
     follow_ticks()
+    take_snapshot()
     threading.Thread(target=status_loop, daemon=True).start()
     poll()
-    return frame
+    return outer
