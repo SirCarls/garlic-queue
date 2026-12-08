@@ -1,0 +1,52 @@
+# Your settings, keys and addresses (made when you use the builder)
+builder_config.json
+mcp_config.json
+ps3_math_mcp.py
+run_mcp.sh
+
+# Portable runtime, toolchains and caches (downloaded or built on your PC)
+.runtime/
+.local_state/
+.ps3dev/
+.xenondev/
+__pycache__/
+
+# Generated at build time (they contain your API key). Anchored with / so x360/source/ is still published.
+/Makefile
+/source/
+/build/
+/ICON0.PNG
+x360/Makefile
+x360/build/
+x360/source/build_config.h
+x360/source/oracle_common.c
+x360/source/oracle_common.h
+x360/source/oracle_ops.h
+x360/source/oracle_page.h
+x360/source/tvui.c
+x360/source/tvui.h
+x360/source/font8x8_basic.h
+x360/source/link.c
+x360/source/link.h
+
+# Build outputs
+*.elf
+*.elf32
+*.elf.map
+*.self
+*.pkg
+*.o
+*.d
+
+# Archives (console softmod files, toolchains, downloads): keep them out of the repository
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.zst
+*.bin
+*.iso
+*.xex

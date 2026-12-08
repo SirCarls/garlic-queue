@@ -1,0 +1,8 @@
+{
+  "kind": "review",
+  "track": "refactor",
+  "goal": "Replace the manual index loop with a list comprehension. Behavior must not change.",
+  "original": "def evens(values):\n    out = []\n    for i in range(len(values)):\n        if values[i] % 2 == 0:\n            out.append(values[i])\n    return out\n",
+  "forbidden_patterns": ["range\\(len\\("],
+  "max_passes": 4
+}

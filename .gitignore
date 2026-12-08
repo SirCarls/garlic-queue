@@ -1,0 +1,17 @@
+# Your own settings and data: never publish these.
+garlic-queue.toml
+/settings.toml
+/data/
+/wiki/
+/panels/
+/RELEASE/
+garlic-queue-data/
+.env
+*.key
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/

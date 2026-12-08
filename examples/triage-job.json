@@ -1,0 +1,9 @@
+{
+  "kind": "triage",
+  "track": "logs",
+  "name": "nightly test run",
+  "log": "examples/sample.log",
+  "exit_code": 1,
+  "fail_patterns": ["\\bFAILED\\b", "Traceback"],
+  "warn_patterns": ["\\bWARNING\\b"]
+}
