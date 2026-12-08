@@ -1,0 +1,66 @@
+# garlic-queue settings. The window (its Connect tab) or `garlic-queue init` makes this file for you:
+#   settings.toml in the garlic-queue folder (portable: run from the unzipped folder), or, for a copy installed
+#   with pip, ~/.config/garlic-queue/config.toml (Linux/macOS) or %APPDATA%\garlic-queue\config.toml (Windows).
+# Paths written without a drive or leading / count from the folder this file is in.
+# Environment variables override these (see README). Every limit is explained in docs/LIMITS.md;
+# a value outside its allowed range is refused at start-up with a message naming it.
+
+[server]
+# The address of your LLM server. Examples:
+#   a server on this computer:              "http://localhost:8080"
+#   a server on another device in your LAN: "http://<that device's address>:8080"
+#   LM Studio:                              "http://localhost:1234/v1"
+#   Ollama:                                 "http://localhost:11434/v1"
+#   Google Gemini (cloud; see docs/LOCAL-LLMS.md): "https://generativelanguage.googleapis.com/v1beta/openai/"
+base_url = "http://localhost:8080"
+
+# Leave empty to use whatever model the server has loaded.
+model = ""
+
+# The NAME of the environment variable that holds your API key. Never put the key itself in this file.
+api_key_env = "GARLIC_QUEUE_API_KEY"
+
+timeout_seconds = 300           # allowed: 5 to 3600
+temperature = 0.2               # allowed: 0.0 to 2.0
+max_reply_tokens = 1500         # allowed: 16 to 32768
+strip_thinking = true          # keep true: hides a thinking model's <think> notes from answers
+# Thinking models (Qwen3, DeepSeek-R1, Gemini 2.5+...): how hard they think before answering.
+# Empty = don't send it (the server's own setting decides). Allowed: none, minimal, low, medium, high.
+# "none" turns thinking off where the server supports it (Ollama, llama.cpp, Gemini Flash). See docs/LOCAL-LLMS.md.
+reasoning_effort = ""
+
+[limits]
+# 0 = ask the server for its context window (llama.cpp /props or /v1/models), else use the fallback.
+context_tokens = 0              # allowed: 0, or 512 to 1048576
+fallback_context_tokens = 4096  # allowed: 512 to 1048576
+chars_per_token = 3.5           # allowed: 1.0 to 8.0
+# Tokens kept free so a borderline prompt is never refused by the server.
+safety_margin_tokens = 256      # allowed: 0 to 8192
+# 0 = no extra limit. Otherwise any prompt longer than this many characters is marked "too large".
+max_input_chars = 0             # allowed: 0 to 10000000
+
+[queue]
+# Where jobs, reports and the tally live. Empty = the "data" folder inside the garlic-queue folder (portable), or
+# for a pip-installed copy: ~/.local/share/garlic-queue (Linux/macOS), %LOCALAPPDATA%\garlic-queue (Windows)
+data_dir = ""
+pause_seconds = 5               # allowed: 0 to 3600
+max_failures = 3                # allowed: 1 to 100
+
+[wiki]
+# Optional: a Wikipedia .zim file for offline lookups. Easiest: run  garlic-queue wiki use "<path>"  and it fills
+# this in for you. Guide: docs/OFFLINE-WIKIPEDIA.md. Empty = off.
+# Typing it yourself? Use single quotes so Windows backslashes work: wiki_zim = 'C:\wiki\file.zim'
+wiki_zim = ""
+wiki_max_chars = 4000           # allowed: 200 to 100000
+wiki_rounds = 3                 # allowed: 0 to 10
+
+[logs]
+# Logs are kept in the data folder's logs folder (garlic-queue logs shows them). "debug" logs everything.
+log_level = ""
+
+[oracle]
+# Optional: the PS3 / Xbox 360 PowerPC Instruction Oracle (README section 9b). Its folder; empty = not used.
+oracle_dir = ""                 # empty = the console-oracle folder that comes with garlic-queue
+# Console addresses; empty = the ones saved by the oracle's builder. Keys: PS3_API_KEY / X360_API_KEY, never here.
+ps3_url = ""
+x360_url = ""

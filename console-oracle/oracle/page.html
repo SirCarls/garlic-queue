@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Instruction oracle</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#9da7b3;--ac:#22c55e;--cy:#38bdf8;--bad:#f87171;--warn:#facc15}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+.w{max-width:1000px;margin:0 auto}
+h1{margin:0;color:var(--ac);font-size:21px}
+.sub{color:var(--mut);font-size:13px;margin:2px 0 12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:14px;margin-bottom:12px}
+h2{margin:0 0 10px;font-size:15px;color:var(--cy)}
+label{display:block;font-size:12px;color:var(--mut);margin:8px 0 3px}
+input,select{width:100%;padding:7px 8px;border-radius:6px;border:1px solid var(--bd);background:#0b0f14;color:var(--tx);font:13px ui-monospace,Consolas,monospace}
+input:focus,select:focus,button:focus-visible,[role=tab]:focus-visible,summary:focus-visible{outline:2px solid #93c5fd;outline-offset:1px}
+.row{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
+.row>div{flex:1;min-width:150px}
+.grid4{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:0 10px}
+button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600;font-size:13px}
+button.g{background:#16a34a}button.s{background:#30363d}
+button:hover{filter:brightness(1.15)}button:disabled{opacity:.5;cursor:default}
+.chips{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:13px;color:var(--mut);margin-top:10px}
+.chips b{color:var(--tx);font-weight:600}
+.tabs{display:flex;gap:4px;margin-bottom:-1px}
+[role=tab]{background:transparent;color:var(--mut);border:1px solid transparent;border-bottom:0;border-radius:8px 8px 0 0;padding:8px 14px}
+[role=tab][aria-selected=true]{background:var(--card);color:var(--tx);border-color:var(--bd)}
+.tabcard{border-top-left-radius:0}
+.formula{font:13px ui-monospace,Consolas,monospace;color:var(--warn);margin-top:6px;min-height:1.4em}
+.hint{font-size:12px;color:var(--mut);margin-top:6px}
+.err{color:var(--bad);margin-top:8px;min-height:1.2em;font-size:13px}
+table{border-collapse:collapse;width:100%;font:13px ui-monospace,Consolas,monospace}
+th{text-align:left;color:var(--mut);font-weight:500;padding:4px 10px 4px 0;white-space:nowrap;vertical-align:top}
+td{padding:4px 0;word-break:break-all}
+.big{color:#7ee787}
+details{margin-top:10px}summary{cursor:pointer;color:var(--mut);font-size:13px}
+pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px;overflow:auto;font-size:12px;color:#7ee787;margin:6px 0 0}
+.hidden{display:none}
+kbd{border:1px solid var(--bd);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px;color:var(--tx)}
+</style></head><body><div class="w">
+<h1 id="title">Instruction oracle</h1>
+<div class="sub" id="subtitle">Runs single PowerPC instructions on the console's real CPU and shows the exact result.</div>
+
+<div class="card">
+<form id="keyform" class="row" autocomplete="off">
+<div style="flex:3"><label for="key">Access key (X-API-Key; shown in the builder)</label>
+<input id="key" type="password" spellcheck="false" placeholder="paste the key here"></div>
+<button type="button" class="s" id="showkey" aria-pressed="false">Show</button>
+<button type="submit" class="g" id="connect">Connect</button>
+</form>
+<div class="chips" id="chips" aria-live="polite"><span>Not connected.</span></div>
+<div class="err" id="keyerr" role="alert"></div>
+</div>
+
+<div class="tabs" role="tablist" aria-label="Tools">
+<button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="true">Run an instruction</button>
+<button role="tab" id="tab-sweep" aria-controls="panel-sweep" aria-selected="false" tabindex="-1">Sweep (many cases)</button>
+<button role="tab" id="tab-math" aria-controls="panel-math" aria-selected="false" tabindex="-1" class="hidden">Math &amp; bytes</button>
+</div>
+
+<section class="card tabcard" role="tabpanel" id="panel-run" aria-labelledby="tab-run">
+<form id="runform" autocomplete="off">
+<div class="row">
+<div style="flex:2"><label for="op">Instruction (type to search, e.g. <kbd>vmadd</kbd>; <kbd>/</kbd> jumps here)</label>
+<input id="op" list="oplist" value="fmadd" spellcheck="false"><datalist id="oplist"></datalist></div>
+<div id="immbox" class="hidden"><label for="imm" id="immlabel">Immediate</label><select id="imm"></select></div>
+<button type="submit" class="g" id="runbtn">Run <kbd>Enter</kbd></button>
+</div>
+<div class="formula" id="formula"></div>
+<div id="opnds"></div>
+<details><summary>Status registers going in (CR, XER, FPSCR, VSCR)</summary>
+<div class="grid4">
+<div><label for="in_cr">CR</label><input id="in_cr" placeholder="0"></div>
+<div><label for="in_xer">XER</label><input id="in_xer" placeholder="0"></div>
+<div><label for="in_fpscr">FPSCR (enable bits are always cleared)</label><input id="in_fpscr" placeholder="0"></div>
+<div><label for="in_vscr">VSCR</label><input id="in_vscr" placeholder="0x00010000"></div>
+</div></details>
+<div class="err" id="runerr" role="alert"></div>
+</form>
+<div id="result" class="hidden" aria-live="polite">
+<h2 style="margin-top:12px">Result <span id="resop" class="hint"></span></h2>
+<table id="restable"></table>
+<div class="row" style="margin-top:8px"><button type="button" class="s" id="copyjson">Copy JSON</button></div>
+<details><summary>Raw reply</summary><pre id="raw"></pre></details>
+</div>
+</section>
+
+<section class="card tabcard hidden" role="tabpanel" id="panel-sweep" aria-labelledby="tab-sweep">
+<p class="hint" style="margin-top:0">Runs many generated inputs through one instruction on the console and returns a single
+hash of all the results. To check your own code, recompute the hash with oracle/sweep.py; to compare two
+consoles, run the command shown under the result, which also finds the first case that differs.</p>
+<form id="sweepform" autocomplete="off">
+<div class="row">
+<div style="flex:2"><label for="sop">Instruction</label><input id="sop" list="oplist" value="fmadd" spellcheck="false"></div>
+<div id="simmbox" class="hidden"><label for="simm">Immediate</label><select id="simm"></select></div>
+<div><label for="smode">Inputs</label><select id="smode">
+<option value="random">random (mixed with edge cases)</option><option value="counter">counter (every value of one operand)</option></select></div>
+<div id="sfieldbox" class="hidden"><label for="sfield">Counted operand</label><select id="sfield"></select></div>
+</div>
+<div class="row">
+<div><label for="scount">Cases</label><input id="scount" value="100000" inputmode="numeric"></div>
+<div><label for="sseed">Seed</label><input id="sseed" value="1"></div>
+<div><label for="sstart">First case</label><input id="sstart" value="0" inputmode="numeric"></div>
+<button type="submit" class="g" id="sweepbtn">Run sweep</button>
+</div>
+<div class="hint">The console does nothing else while a sweep runs; about a million cases take a second or two.</div>
+<div class="err" id="sweeperr" role="alert"></div>
+</form>
+<table id="sweepres" class="hidden" style="margin-top:10px" aria-live="polite"></table>
+</section>
+
+<section class="card tabcard hidden" role="tabpanel" id="panel-math" aria-labelledby="tab-math">
+<form id="mathform" autocomplete="off"><h2>Expression (PS3 double precision)</h2>
+<div class="row"><div style="flex:3"><label for="expr">Expression</label><input id="expr" value="(3**4 + 19) / 5"></div>
+<div><label for="expect">Expected (for Check)</label><input id="expect" value="20"></div>
+<button type="submit" class="g" data-path="/solve">Solve</button>
+<button type="button" id="verifybtn">Check</button></div></form>
+<form id="bytesform" autocomplete="off"><h2 style="margin-top:14px">Big-endian bytes</h2>
+<div class="row"><div style="flex:2"><label for="hex">Hex bytes</label><input id="hex" value="0000002A3F8000000102"></div>
+<div><label for="fmt">Struct format (&gt; then bBhHiIqQfdx)</label><input id="fmt" value="&gt;IfH"></div>
+<button type="submit" class="g">Unpack</button>
+<button type="button" id="decodebtn">Decode 4 or 8 bytes</button></div></form>
+<div class="err" id="matherr" role="alert"></div>
+<pre id="mathout" class="hidden"></pre>
+</section>
+
+<p class="hint">Only devices on your own network can reach this page; every request needs the key. Keys are kept in this
+browser tab only (session storage).</p>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const VEC=1,FPU=2,GPR=4,CR=8,XER=16,VSCR=32,FPSCR=64;
+let OPS=new Map(),target="",lastJson="";
+const keyEl=$("key");
+try{keyEl.value=sessionStorage.getItem("oracle_key")||""}catch(e){}
+
+function key(){return keyEl.value.trim()}
+async function api(path,body){
+  const k=key();if(!k)throw new Error("Enter the access key first.");
+  const opt={headers:{"X-API-Key":k}};
+  if(body!==undefined){opt.method="POST";opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body)}
+  let r;
+  try{r=await fetch(path,opt)}catch(e){throw new Error("Could not reach the console ("+e.message+").")}
+  const t=await r.text();let d=null;try{d=JSON.parse(t)}catch(e){}
+  if(!r.ok)throw new Error((d&&d.error)||("HTTP "+r.status));
+  return d===null?t:d;
+}
+function chips(items){const c=$("chips");c.textContent="";
+  for(const [k,v] of items){const s=document.createElement("span");s.append(k+": ");const b=document.createElement("b");b.textContent=String(v);s.append(b);c.append(s)}}
+
+async function connect(){
+  $("keyerr").textContent="";
+  try{sessionStorage.setItem("oracle_key",key())}catch(e){}
+  try{
+    const st=await api("/api/status");const ops=await api("/ops");
+    target=ops.target;
+    const name=target==="ps3"?"PS3":"Xbox 360";
+    $("title").textContent=name+" instruction oracle";
+    document.title=name+" instruction oracle";
+    chips([["Console",ops.model||name],["Address",st.ip+":"+st.port],["Instructions",ops.count],
+           ["Table",ops.hash.slice(0,12)],["Requests",st.requests],["Refused",st.blocked]]);
+    $("tab-math").classList.toggle("hidden",target!=="ps3");
+    if(!OPS.size)await loadOps();
+  }catch(e){$("keyerr").textContent=e.message;chips([["Status","not connected"]])}
+}
+async function loadOps(){
+  const list=await api("/ops-list");OPS=new Map();const dl=$("oplist");dl.textContent="";
+  for(const [name,cls,formula,immNames,imms] of list){
+    OPS.set(name,{name,cls,formula,immNames,imms});
+    const o=document.createElement("option");o.value=name;o.label=formula||"";dl.append(o)}
+  refreshOp("op","imm","immbox","immlabel",true);refreshOp("sop","simm","simmbox",null,false);
+}
+function fillImm(sel,op){const prev=sel.value;sel.textContent="";
+  for(const v of op.imms){const o=document.createElement("option");const t=Array.isArray(v)?v.join(","):String(v);o.value=t;o.textContent=t;sel.append(o)}
+  if([...sel.options].some(o=>o.value===prev))sel.value=prev}
+function refreshOp(opId,immId,boxId,labelId,isRun){
+  const op=OPS.get($(opId).value.trim());
+  const has=!!(op&&op.imms.length);$(boxId).classList.toggle("hidden",!has);
+  if(has){fillImm($(immId),op);if(labelId)$(labelId).textContent=op.immNames.length?op.immNames.join(", "):"Immediate"}
+  if(isRun){$("formula").textContent=op?(op.formula||op.name)+"   [uses "+uses(op.cls)+"]":(OPS.size?"Unknown instruction for this console.":"");buildOperands(op)}
+  else{const f=$("sfield");const prev=f.value;f.textContent="";
+    for(const n of fieldsFor(op?op.cls:0)){const o=document.createElement("option");o.value=n;o.textContent=n;f.append(o)}
+    if([...f.options].some(o=>o.value===prev))f.value=prev}
+}
+function uses(cls){const u=[];if(cls&VEC)u.push("vector regs");if(cls&FPU)u.push("float regs");if(cls&GPR)u.push("integer regs");
+  if(cls&CR)u.push("CR");if(cls&XER)u.push("XER");if(cls&FPSCR)u.push("FPSCR");if(cls&VSCR)u.push("VSCR");return u.join(", ")}
+function fieldsFor(cls){const f=[];if(cls&VEC)f.push("vd","va","vb","vc");if(cls&FPU)f.push("fd","fa","fb","fc");if(cls&GPR)f.push("rd","ra","rb","rc");
+  return f.length?f:["vd","va","vb","vc","fd","fa","fb","fc","rd","ra","rb","rc"]}
+
+const saved={};let builtFor;
+function buildOperands(op){
+  const box=$("opnds");
+  if(op===builtFor)return;  /* same instruction: keep the fields (and the focus) as they are */
+  builtFor=op;
+  box.querySelectorAll("input").forEach(i=>saved[i.id]=i.value);
+  box.textContent="";if(!op)return;
+  const groups=[];
+  if(op.cls&VEC)groups.push(["Vector registers: 32 hex digits, or 4 numbers like 1, 2.5, -3, 0 (stored as float32)",["vd","va","vb","vc"],"v"]);
+  if(op.cls&FPU)groups.push(["Float registers: a number (1.5, -2e10, inf, nan), or 0x + 16 hex digits of the double",["fd","fa","fb","fc"],"f"]);
+  if(op.cls&GPR)groups.push(["Integer registers: decimal (may be negative) or 0x hex, 64-bit",["rd","ra","rb","rc"],"r"]);
+  for(const [title,names] of groups){
+    const l=document.createElement("div");l.className="hint";l.textContent=title;box.append(l);
+    const g=document.createElement("div");g.className="grid4";
+    for(const n of names){const d=document.createElement("div");const lab=document.createElement("label");
+      lab.htmlFor="in_"+n;lab.textContent=n[0]+n[1].toUpperCase()+(n[1]==="d"?" (in; only some ops read it)":"");
+      const i=document.createElement("input");i.id="in_"+n;i.spellcheck=false;i.value=saved["in_"+n]||"";i.placeholder="0";
+      d.append(lab,i);g.append(d)}
+    box.append(g)}
+}
+/* --- number helpers --- */
+const dv=new DataView(new ArrayBuffer(8));
+function f32hex(x){dv.setFloat32(0,x);return dv.getUint32(0).toString(16).padStart(8,"0")}
+function hexf32(h){dv.setUint32(0,parseInt(h,16)>>>0);return dv.getFloat32(0)}
+function hexf64(h){dv.setUint32(0,parseInt(h.slice(0,8),16)>>>0);dv.setUint32(4,parseInt(h.slice(8,16),16)>>>0);return dv.getFloat64(0)}
+function fmt(x){return Object.is(x,-0)?"-0":String(x)}
+function vecIn(s){s=s.trim();if(!s)return null;const c=s.replace(/^0x/i,"").replace(/[\s_]/g,"");
+  if(/^[0-9a-f]{32}$/i.test(c))return c;
+  const parts=s.split(/[\s,;]+/).filter(Boolean);
+  if(parts.length===4&&parts.every(p=>!isNaN(Number(p))||/^-?(inf|infinity|nan)$/i.test(p)))
+    return parts.map(p=>f32hex(/nan/i.test(p)?NaN:/inf/i.test(p)?(p[0]==="-"?-Infinity:Infinity):Number(p))).join("");
+  throw new Error("A vector is 32 hex digits or 4 numbers.")}
+function intIn(s){s=s.trim();if(!s)return null;
+  try{let v=BigInt(s);if(v<0n)v+=1n<<64n;if(v<0n||v>=(1n<<64n))throw 0;return "0x"+v.toString(16)}
+  catch(e){throw new Error("Integers are decimal or 0x hex, and fit in 64 bits: "+s)}}
+function u64(h){return BigInt(h)}
+function s64(h){let v=BigInt(h);if(v>=1n<<63n)v-=1n<<64n;return v}
+function flags(v,defs){return defs.filter(([b])=>v&(1<<b)).map(([,n])=>n).join(" ")||"none"}
+
+async function run(ev){
+  ev.preventDefault();$("runerr").textContent="";
+  const name=$("op").value.trim();const op=OPS.get(name);
+  if(!OPS.size){await connect();if(!OPS.size)return}
+  if(!op){$("runerr").textContent="Pick an instruction from the list (this console has "+OPS.size+").";return}
+  const p={op:name};
+  try{
+    if(op.imms.length)p.imm=$("imm").value.split(",").map(Number);
+    for(const n of ["vd","va","vb","vc"]){const e=$("in_"+n);if(e){const v=vecIn(e.value);if(v)p[n]=v}}
+    for(const n of ["fd","fa","fb","fc"]){const e=$("in_"+n);if(e&&e.value.trim())p[n]=e.value.trim()}
+    for(const n of ["rd","ra","rb","rc"]){const e=$("in_"+n);if(e){const v=intIn(e.value);if(v)p[n]=v}}
+    for(const n of ["cr","xer","fpscr","vscr"]){const v=intIn($("in_"+n).value);if(v)p[n]=v}
+  }catch(e){$("runerr").textContent=e.message;return}
+  $("runbtn").disabled=true;
+  try{const d=await api("/exec",p);show(op,d)}catch(e){$("runerr").textContent=e.message}
+  finally{$("runbtn").disabled=false}
+}
+function row(t,k,v,cls){const tr=document.createElement("tr");const th=document.createElement("th");th.textContent=k;
+  const td=document.createElement("td");td.textContent=v;if(cls)td.className=cls;tr.append(th,td);t.append(tr)}
+function show(op,d){
+  lastJson=JSON.stringify(d,null,2);$("raw").textContent=lastJson;
+  $("resop").textContent=d.op+(d.imm&&d.imm.length?" "+d.imm.join(","):"")+"  (word "+d.word+")";
+  const t=$("restable");t.textContent="";
+  if(op.cls&VEC){const h=d.vd;const w=[0,1,2,3].map(i=>h.slice(i*8,i*8+8));
+    row(t,"vD",w.join(" "),"big");row(t,"vD as float32",w.map(x=>fmt(hexf32(x))).join(",  "));
+    row(t,"vD as int32",w.map(x=>(parseInt(x,16)|0)).join(",  "))}
+  if(op.cls&FPU){row(t,"fD",d.fd,"big");const h=d.fd.slice(2);
+    row(t,"fD as double",fmt(hexf64(h)));row(t,"fD as single",fmt(Math.fround(hexf64(h))))}
+  if(op.cls&GPR){row(t,"rD",d.rd,"big");row(t,"rD signed / unsigned",s64(d.rd)+"  /  "+u64(d.rd));
+    row(t,"rD low 32 bits",(Number(u64(d.rd)&0xffffffffn)|0)+"  (0x"+(u64(d.rd)&0xffffffffn).toString(16)+")")}
+  if(op.cls&CR){const c=parseInt(d.cr,16)>>>0;const f0=c>>>28;
+    const bits=v=>v.toString(2).padStart(4,"0");
+    row(t,"CR",d.cr+(op.cls&GPR?"   field 0: "+(["LT","GT","EQ","SO"].filter((n,i)=>f0&(8>>i)).join(" ")||"none"):"")+
+      (op.cls&FPU?"   field 1 (FX FEX VX OX): "+bits((c>>>24)&15):"")+(op.cls&VEC?"   field 6 (all, -, none, -): "+bits((c>>>4)&15):""))}
+  if(op.cls&XER){const x=Number(u64(d.xer)&0xffffffffn);row(t,"XER",d.xer+"   "+flags(x,[[31,"SO"],[30,"OV"],[29,"CA"]]))}
+  if(op.cls&FPSCR){const f=parseInt(d.fpscr,16)>>>0;
+    row(t,"FPSCR",d.fpscr+"   "+flags(f,[[31,"FX"],[30,"FEX"],[29,"VX"],[28,"OX"],[27,"UX"],[26,"ZX"],[25,"XX"],[24,"VXSNAN"],[23,"VXISI"],[22,"VXIDI"],[21,"VXZDZ"],[20,"VXIMZ"],[19,"VXVC"],[18,"FR"],[17,"FI"],[10,"VXSOFT"],[9,"VXSQRT"],[8,"VXCVI"]])+"   FPRF "+((f>>>12)&31).toString(2).padStart(5,"0"))}
+  if(op.cls&VSCR){const v=parseInt(d.vscr,16)>>>0;row(t,"VSCR",d.vscr+"   "+flags(v,[[16,"NJ"],[0,"SAT"]]))}
+  $("result").classList.remove("hidden");
+}
+async function sweep(ev){
+  ev.preventDefault();$("sweeperr").textContent="";
+  if(!OPS.size){await connect();if(!OPS.size)return}
+  const name=$("sop").value.trim();const op=OPS.get(name);
+  if(!op){$("sweeperr").textContent="Pick an instruction from the list.";return}
+  const p={op:name,mode:$("smode").value};
+  try{if(op.imms.length)p.imm=$("simm").value.split(",").map(Number);
+    if(p.mode==="counter")p.field=$("sfield").value;
+    p.count=$("scount").value.trim();p.seed=intIn($("sseed").value)||"0";p.start=$("sstart").value.trim()||"0";
+    if(!/^\d+$/.test(p.count)||!/^\d+$/.test(p.start))throw new Error("Cases and first case are whole numbers.");
+    p.count=Number(p.count);p.start=Number(p.start);
+  }catch(e){$("sweeperr").textContent=e.message;return}
+  $("sweepbtn").disabled=true;$("sweepbtn").textContent="Running...";
+  try{const d=await api("/sweep",p);const t=$("sweepres");t.textContent="";
+    row(t,"Hash",d.hash,"big");row(t,"Cases",d.count.toLocaleString()+" from "+d.start+" ("+d.mode+(d.field?" "+d.field:"")+", seed "+d.seed+")");
+    row(t,"Time",d.ms+" ms"+(d.ms?"  ("+Math.round(d.count*1000/d.ms).toLocaleString()+" cases/s)":""));
+    row(t,"Same sweep from a PC","python3 tools/oracle_client.py sweep --"+(target==="ps3"?"ps3":"x360")+" http://"+location.host+
+      " --op "+d.op+(p.imm?" --imm "+p.imm.join(","):"")+" --count "+d.count+" --seed "+d.seed+(d.start?" --start "+d.start:"")+
+      (d.field?" --mode counter --field "+d.field:""));
+    t.classList.remove("hidden")}
+  catch(e){$("sweeperr").textContent=e.message}
+  finally{$("sweepbtn").disabled=false;$("sweepbtn").textContent="Run sweep"}
+}
+async function mathCall(path,body){$("matherr").textContent="";
+  try{const d=await api(path,body);$("mathout").textContent=JSON.stringify(d,null,2);$("mathout").classList.remove("hidden")}
+  catch(e){$("matherr").textContent=e.message}}
+
+/* --- tabs: click, or arrow keys / Home / End on the tab row --- */
+const tabs=[...document.querySelectorAll("[role=tab]")];
+function select(tab){for(const t of tabs){const on=t===tab;t.setAttribute("aria-selected",on);t.tabIndex=on?0:-1;
+  $(t.getAttribute("aria-controls")).classList.toggle("hidden",!on)}tab.focus()}
+tabs.forEach(t=>{t.addEventListener("click",()=>select(t));
+  t.addEventListener("keydown",e=>{const vis=tabs.filter(x=>!x.classList.contains("hidden"));let i=vis.indexOf(t);
+    if(e.key==="ArrowRight")i=(i+1)%vis.length;else if(e.key==="ArrowLeft")i=(i+vis.length-1)%vis.length;
+    else if(e.key==="Home")i=0;else if(e.key==="End")i=vis.length-1;else return;e.preventDefault();select(vis[i])})});
+
+$("keyform").addEventListener("submit",e=>{e.preventDefault();connect()});
+$("showkey").addEventListener("click",()=>{const on=keyEl.type==="password";keyEl.type=on?"text":"password";
+  $("showkey").textContent=on?"Hide":"Show";$("showkey").setAttribute("aria-pressed",on)});
+$("runform").addEventListener("submit",run);
+$("sweepform").addEventListener("submit",sweep);
+for(const [id,f] of [["op",()=>refreshOp("op","imm","immbox","immlabel",true)],["sop",()=>refreshOp("sop","simm","simmbox",null,false)]]){
+  $(id).addEventListener("input",f);$(id).addEventListener("change",f)}
+$("smode").addEventListener("change",()=>$("sfieldbox").classList.toggle("hidden",$("smode").value!=="counter"));
+$("copyjson").addEventListener("click",async()=>{try{await navigator.clipboard.writeText(lastJson);$("copyjson").textContent="Copied"}
+  catch(e){$("copyjson").textContent="Select the raw reply below"}setTimeout(()=>$("copyjson").textContent="Copy JSON",1500)});
+$("mathform").addEventListener("submit",e=>{e.preventDefault();mathCall("/solve",{expression:$("expr").value})});
+$("verifybtn").addEventListener("click",()=>mathCall("/verify",{expression:$("expr").value,expected:$("expect").value}));
+$("bytesform").addEventListener("submit",e=>{e.preventDefault();mathCall("/be-struct",{fmt:$("fmt").value,hex:$("hex").value})});
+$("decodebtn").addEventListener("click",()=>mathCall("/be-decode",{hex:$("hex").value}));
+document.addEventListener("keydown",e=>{if(e.key==="/"&&!/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)){
+  e.preventDefault();select($("tab-run"));$("op").focus();$("op").select()}});
+if(key())connect();else keyEl.focus();
+</script></body></html>
