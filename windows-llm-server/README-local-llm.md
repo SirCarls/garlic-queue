@@ -230,10 +230,7 @@ Configure). The script never edits Cline's files.
 
 ## Useful switches (start-llm.ps1)
 
-`-CoolMode` (ub 64, 3 threads) · `-AutoRelaunch` (restart in cool mode after a red-zone stop) ·
-`-MaxCpuPercent 80` (stronger CPU cap) · `-ContextSize 16384|65536` · `-Mode instruct` (thinking off) ·
-`-IdleSleepSeconds 0` (keep the model loaded) · `-Lan` (serve other PCs on your home network) · `-Fast` (bigger GPU batches for faster prompt reading; laptop-safe: half the CPU cores (4 to 8), LLM Cool plan and thermal governor stay on) · `-AllowBattery` (by default it refuses to start on battery and stops after 30 s unplugged) · `-KeepAwake` · `-ForRea` (64K context for REA's tools) · `-Recalibrate` · `-NoPowerPlan` · `-RemovePowerPlanOnExit` ·
-`-MaxCommitGB 0` (turn off the RAM cap)
+`-Backend Auto|Cuda|Vulkan|Cpu` (supports discrete NVIDIA, AMD/Intel integrated GPUs via Vulkan, and CPU fallback) · `-ModelDir <folder>` (or `model-dir.txt`, quotes spaces safely) · `-CoolMode` (ub 64, 3 threads) · `-AutoRelaunch` (restart in cool mode after a red-zone stop) · `-MaxCpuPercent 80` (stronger CPU cap) · `-ContextSize 16384|65536` · `-Mode instruct` (thinking off) · `-IdleSleepSeconds 0` (keep the model loaded) · `-Lan` (serve other PCs on your home network) · `-Fast` (bigger GPU batches for faster prompt reading; laptop-safe: half the CPU cores (4 to 8), LLM Cool plan and thermal governor stay on) · `-AllowBattery` (by default it refuses to start on battery and stops after 30 s unplugged) · `-KeepAwake` · `-ForRea` (64K context for REA's tools) · `-Recalibrate` · `-NoPowerPlan` · `-RemovePowerPlanOnExit` · `-MaxCommitGB -1` (auto-calculated RAM cap from free/total RAM; set `0` to turn off) · Killswitch: respects `SUITE_OFF.flag` / `GARLIC_MASTER_OFF`.
 
 ## Thermal zones
 

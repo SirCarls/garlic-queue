@@ -25,10 +25,10 @@ import urllib.error
 import urllib.request
 
 
-PORTS = (8080, 1234, 11434, 8000)    # llama-server and the Windows suite, LM Studio, Ollama, vLLM
-CONNECT_SECONDS = 0.5                 # nothing listening: known in half a second
-ANSWER_SECONDS = 4                    # a model server answers its health page at once, even while busy
-RECHECK_SECONDS = 1                   # a saved server that misses one question is asked once more after this
+PORTS = (8080, 1234, 11434, 8000)  # llama-server and the Windows suite, LM Studio, Ollama, vLLM
+CONNECT_SECONDS = 0.5  # nothing listening: known in half a second
+ANSWER_SECONDS = 4  # a model server answers its health page at once, even while busy
+RECHECK_SECONDS = 1  # a saved server that misses one question is asked once more after this
 # The PS3 / Xbox 360 instruction oracle answers every page but its start page with a key error, so without this
 # check it looks like a model server that needs a key (owner 12-08: Find listed the PS3 as a "new model server").
 ORACLE_TITLE = b"<title>Instruction oracle</title>"
@@ -65,11 +65,11 @@ def local_subnets():
                 addresses.add(address)
     except (OSError, subprocess.SubprocessError):
         pass
-    if not addresses:   # Windows, macOS or no `ip` tool: ask which address a home-network packet would leave from
+    if not addresses:  # Windows, macOS or no `ip` tool: ask which address a home-network packet would leave from
         for net in PRIVATE:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                    s.connect((str(next(net.hosts())), 9))      # sends nothing: only picks the route
+                    s.connect((str(next(net.hosts())), 9))  # sends nothing: only picks the route
                     addresses.add(s.getsockname()[0])
             except OSError:
                 pass
@@ -105,7 +105,7 @@ def _page(url, timeout=ANSWER_SECONDS, opener=None):
     try:
         with (opener or _OPENER.open)(request, timeout=timeout) as r:
             return r.read(65536) if r.status == 200 else b""
-    except (OSError, ValueError):       # HTTPError is an OSError too
+    except (OSError, ValueError):  # HTTPError is an OSError too
         return b""
 
 
@@ -152,8 +152,8 @@ def ask_host(ip, port, opener=None):
     elif status in (401, 403) and isinstance(listing, dict) and "error" in listing:
         state = state or "needs a key"
     if state == "needs a key" and is_console_oracle(root, opener=opener):
-        return None         # a console's instruction oracle (Find my consoles lists it), not a model server
-    if state is None:       # Ollama answers its own listing, not /v1/models on older versions
+        return None  # a console's instruction oracle (Find my consoles lists it), not a model server
+    if state is None:  # Ollama answers its own listing, not /v1/models on older versions
         try:
             status, tags = _get(root + "/api/tags", opener=opener)
         except (OSError, ValueError):
@@ -192,7 +192,7 @@ def scan(nets=None, ports=PORTS, opener=None, connect=None):
             try:
                 connect(ip, port)
             except OSError:
-                continue            # nothing listening there: the usual case
+                continue  # nothing listening there: the usual case
             hit = ask_host(ip, port, opener=opener)
             if hit:
                 with lock:
@@ -275,7 +275,6 @@ def answers_with_key(address, settings, opener=None, listed=None):
 
 
 def _with_base(settings, base_url):
-    import copy
     one = copy.copy(settings)
     one.base_url = base_url
     return one
@@ -298,23 +297,23 @@ def match(settings, found, opener=None):
             results[name] = ("here", saved[name])
             continue
         host, port = host_port(one.base_url)
-        if answers_at(host, port, opener=opener):   # outside the searched networks, on another port, or it missed
-                                                     # the search's one question
+        if answers_at(host, port, opener=opener):  # outside the searched networks, on another port, or it missed
+                                                   # the search's one question
             results[name] = ("here", saved[name])
             continue
         results[name] = ("off", None)
         if not one.api_key:
-            continue                # no key, no way to tell which found server it is
+            continue  # no key, no way to tell which found server it is
         for hit in found:
             if hit["address"] in claimed:
                 continue
             if hit["models"] and one.model and one.model not in hit["models"]:
-                continue            # it lists its models without a key, and this one's model isn't among them
+                continue  # it lists its models without a key, and this one's model isn't among them
             if answers_with_key(hit["address"], one, opener=opener):
                 results[name] = ("moved", moved_address(one.base_url, hit["address"]))
                 claimed.add(hit["address"])
                 break
-    for name, one in planned_with_key(settings):     # pairing: a planned server whose key is here
+    for name, one in planned_with_key(settings):  # pairing: a planned server whose key is here
         results[name] = ("not found", None)
         for hit in found:
             if hit["address"] in claimed:
@@ -326,15 +325,19 @@ def match(settings, found, opener=None):
                 results[name] = ("paired", moved_address(one.base_url, hit["address"]))
                 claimed.add(hit["address"])
                 break
-            if listed:          # the key works there, the model name doesn't: say so instead of "not found"
+            if listed:  # the key works there, the model name doesn't: say so instead of "not found"
                 results[name] = ("wrong model", f"{hit['address']} lists {', '.join(listed[:4])}, not {one.model}")
     new = [h for h in found if h["address"] not in claimed]
     return results, new
 
 
 def find(settings, opener=None, nets=None, connect=None):
-    """Search (the usual ports plus every set-up server's own) and match: (results, new) as match() gives them."""
-    ports = sorted(set(PORTS) | {host_port(s.base_url)[1] for _, s in set_up_servers(settings)})
+    """Search (the usual ports plus every set-up and planned server's own) and match: (results, new)."""
+    ports = sorted(
+        set(PORTS)
+        | {host_port(s.base_url)[1] for _, s in set_up_servers(settings)}
+        | {host_port(s.base_url)[1] for _, s in planned_with_key(settings)}
+    )
     return match(settings, scan(nets=nets, ports=ports, opener=opener, connect=connect), opener=opener)
 
 
@@ -350,8 +353,8 @@ def save_moved(settings, results, path):
             set_value_in_file(path, "base_url", where)
         else:
             set_server_value_in_file(path, name, "base_url", where)
-            if state == "paired":
-                set_server_value_in_file(path, name, "enabled", True)
+        if state == "paired":
+            set_server_value_in_file(path, name, "enabled", True)
         changed.append(name)
     return changed
 

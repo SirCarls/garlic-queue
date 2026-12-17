@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ORACLE = ROOT / "console-oracle"
-SKIP_DIRS = {"__pycache__", ".runtime", ".local_state", ".ps3dev", ".xenondev", "build", "data", ".git"}
+SKIP_DIRS = {"__pycache__", ".runtime", ".local_state", ".ps3dev", ".xenondev", ".toolchain", ".gradle", "build", "data", ".git"}
 SHARED_SYNTAX_CHECK = ("oracle_common.c", "link.c", "btlink.c", "tvui.c", "btadapter.c")
 # Copied into libxenon by the builder (patch_libxenon_bt) and compiled with it, not with the 360 program.
 LIBXENON_DRIVERS = ("x360_usbbt.c",)

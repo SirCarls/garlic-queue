@@ -108,7 +108,7 @@ button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
       <div><label>Default Port (1024-65535)</label><input id="port"></div>
       <div>
         <label>X-API-Key (baked into PS3 PKG &amp; MCP)</label>
-        <div class="inline"><input id="api_key"><button type="button" onclick="randKey()">Random</button></div>
+        <div class="inline"><input id="api_key" type="password" autocomplete="off"><button type="button" onclick="randKey()">Random</button></div>
       </div>
       <div><label>PS3 LAN IP (webMAN / Test / Live UI)</label><input id="ps3_ip"></div>
       <div><label>webMAN FTP User</label><input id="ftp_user"></div>
@@ -142,7 +142,7 @@ button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
       <div><label>360 Port (1024-65535)</label><input id="x360_port"></div>
       <div>
         <label>360 X-API-Key (baked into xenon.elf)</label>
-        <div class="inline"><input id="x360_key"><button type="button" onclick="randKey360()">Random</button></div>
+        <div class="inline"><input id="x360_key" type="password" autocomplete="off"><button type="button" onclick="randKey360()">Random</button></div>
       </div>
       <div><label>360 USB folder (FAT32 stick root on this PC)</label><input id="x360_usb" placeholder="the stick's mount folder"></div>
       <div><label><input type="checkbox" id="x360_is_e" style="width:auto"> The 360 is a 360 E (for the Bad Update stick)</label></div>
@@ -153,9 +153,9 @@ button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
     <div class="btns">
       <button class="g2" onclick="runAction('/api/x360_toolchain')">A. Build 360 Toolchain (long)</button>
       <button class="g" onclick="runAction('/api/x360_build')">B. Build 360 Oracle</button>
-      <button onclick="runAction('/api/x360_softmod_usb')">First time: put Peer Pressure on the USB stick</button>
-      <button onclick="runAction('/api/x360_badupdate_usb')">Or: make the Bad Update stick (from x360/badupdate/)</button>
-      <button class="pu" onclick="runAction('/api/x360_deploy')">C. Copy to USB as xenon.elf</button>
+      <button onclick="usbAction('/api/x360_softmod_usb', 'Put Peer Pressure installer on')">First time: put Peer Pressure on the USB stick</button>
+      <button onclick="usbAction('/api/x360_badupdate_usb', 'Write Bad Update files to')">Or: make the Bad Update stick (from x360/badupdate/)</button>
+      <button class="pu" onclick="usbAction('/api/x360_deploy', 'Copy xenon.elf to')">C. Copy to USB as xenon.elf</button>
       <button class="cy" onclick="runAction('/api/x360_test')">Test 360 Node</button>
       <button class="g" onclick="runAction('/api/selftest', {which: 'x360'})">Self-test 360</button>
       <button onclick="runAction('/api/speedtest', {which: 'x360'})">Speed test 360</button>
@@ -337,6 +337,12 @@ async function apiPost(path, payload) {
 async function runAction(path, extra) {
   await apiPost(path, Object.assign(gatherCfg(), extra || {}));
   pollState();
+}
+async function usbAction(path, label) {
+  const cfg = gatherCfg();
+  if (!cfg.x360_usb) { alert('Set the 360 USB folder first.'); return; }
+  if (!confirm(label + ' USB stick:\n\n' + cfg.x360_usb + '\n\nMake sure this is your FAT32 Xbox 360 USB stick.')) return;
+  await runAction(path);
 }
 
 async function randKey() {

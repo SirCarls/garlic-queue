@@ -70,9 +70,17 @@ Its official page is <https://github.com/GoldHEN/GoldHEN>. No GoldHEN? Use Part 
 
 1. **Check the PS4's system software version.** On the PS4, open **Settings → System → System Information** and
    look at **System Software**.
-   Garlic LLM 1.22 is tested on 9.00, 9.04, 11.00, 11.52, 12.02, 12.50, 13.50, 13.52, 14.00 and 14.02. Other
-   versions haven't been tested yet.
-2. **Pick a package.** Each package is one file with the app and its model inside.
+   Garlic LLM 1.22 (and our **Custom Multi-Model Garlic-LLM Fork `GRLCCST01`**) runs on 9.00, 9.04, 11.00, 11.52,
+   **12.00** (for example via **Vue-After-Free (`CUSA00960`) → GoldHEN**), 12.02, 12.50, 13.50, 13.52, 14.00 and 14.02.
+   Other versions haven't been tested yet. For full firmware setup details (including blocking Sony updates on `12.00`
+   with DNS `62.210.38.117` and using Rest Mode), see [PS4 GoldHEN & Garlic LLM Complete Setup Guide](PS4%20GoldHEN%20%26%20Garlic%20LLM%20Complete%20Setup%20Guide.md)
+   and [PS4-CUSTOM-PKG-AND-ZIM-GUIDE.md](PS4-CUSTOM-PKG-AND-ZIM-GUIDE.md).
+2. **Pick a package (Stock `PSAI*` or Custom Fork `GRLCCST01`).** Each package is one file with the app and its model inside:
+   - **Stock Garlic LLM 1.22** (USB install via GoldHEN Package Installer):
+   - **Custom Multi-Model Garlic-LLM Fork (`GRLCCST01`)** (isolated `/data/garlic_custom/` install alongside stock `PSAI*`;
+     adds 3-UI model switching across PS4 TV Settings / Web UI / `garlic-queue`, Voice Killswitch, built-in `x86_64` oracles,
+     and LAN console probe): click **Build Custom Garlic-LLM .pkg & Deliver** on the **Consoles → PlayStation 4** tab
+     (or run `./garlic-queue.sh ps4-pkg`) for 1-button patching + `.pkg` build + encrypted GLK1 / GoldHEN FTP (`:2121`) delivery.
 
    | Package | File size | Free space needed on the PS4 | Pick it if |
    |---|---|---|---|

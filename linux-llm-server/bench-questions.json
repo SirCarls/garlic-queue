@@ -1,0 +1,15 @@
+{
+  "suffix": "Be brief. End your reply with one line exactly like: Final answer: <answer>",
+  "questions": [
+    { "id": "fps-ratio", "q": "A game runs physics at a fixed 60 Hz step and renders at 144 FPS. On average, how many physics steps run per rendered frame? Give 3 decimals.", "expect": [["0.417", "0.4167", "5/12"]], "forbid": [] },
+    { "id": "frames", "q": "A game renders at a steady 30 FPS. How many frames are rendered in 2.5 seconds?", "expect": [["75"]], "forbid": [] },
+    { "id": "float-bits", "q": "The 32-bit IEEE-754 bit pattern 0x40490FDB is read as a float. What is its value rounded to 2 decimals?", "expect": [["3.14"]], "forbid": [] },
+    { "id": "endian", "q": "Four bytes in memory are 12 34 56 78 (in that order). Read them as a little-endian 32-bit unsigned integer. What is the value in hex?", "expect": [["0x78563412", "78563412"]], "forbid": [] },
+    { "id": "rlwinm", "q": "PowerPC: r4 = 0x12345678. After 'rlwinm r3, r4, 8, 24, 31', what is r3 in hex?", "expect": [["0x12", "0x00000012"]], "forbid": ["0x34567812"] },
+    { "id": "syllogism", "q": "All A are B. No B are C. Can any A be C? Answer YES or NO.", "expect": [["no"]], "forbid": ["yes"] },
+    { "id": "sum-squares", "q": "What does this Python print? print(sum(i*i for i in range(1, 11)))", "expect": [["385"]], "forbid": [] },
+    { "id": "smoothing", "q": "Frame-rate independent smoothing: x += (t - x) * (1 - exp(-k * dt)). With x = 0, t = 1, k = 10 and one step of dt = 0.1, what is x? Give 3 decimals.", "expect": [["0.632", "0.6321"]], "forbid": [] },
+    { "id": "c-division", "q": "In C (C99 or later), int x = -7; what are x / 2 and x % 2? Give both numbers separated by a space.", "expect": [["-3"], ["-1"]], "forbid": ["-4"] },
+    { "id": "lerp-fps", "q": "Each frame a game does x = x + (1 - x) * 0.1, starting from x = 0. After exactly one second, what is x at 60 FPS and at 30 FPS? Give both to 3 decimals, 60 FPS first.", "expect": [["0.998"], ["0.958", "0.957"]], "forbid": [] }
+  ]
+}

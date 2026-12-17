@@ -1,13 +1,8 @@
 /* The on-TV control panel shared by the PS3 and Xbox 360 programs.
  *
- * It draws a title, a few status lines and a row of buttons, and handles a
- * gamepad, a USB keyboard and a USB mouse the same way on both consoles:
- *
- *   arrows / D-pad      move between buttons
- *   Enter / Space / A   press the selected button (Cross on the PS3)
- *   Esc / B             cancel a "press again to confirm"
- *   letter keys         press the button with that shortcut
- *   mouse               point at a button and click it
+ * Hardened against UI softlocks:
+ * - Tracks last_nlines so growing/shrinking status cards always re-layout buttons
+ *   below the card instead of painting over Exit / Reboot / Power off.
  *
  * Drawing goes through one callback that fills a rectangle, so each program
  * decides how pixels reach the screen. Colours are 0xRRGGBB. */
@@ -15,8 +10,8 @@
 #include <stdint.h>
 
 #define TVUI_MAX_BUTTONS 10
-#define TVUI_MAX_LINES   14
-#define TVUI_LINE_LEN    100
+#define TVUI_MAX_LINES 14
+#define TVUI_LINE_LEN 100
 
 /* Keys other than printable ASCII. */
 enum {
@@ -47,18 +42,19 @@ typedef struct {
 
 typedef struct {
     const char *title;
-    const char *help;              /* first help line; NULL for the default */
+    const char *help;  /* first help line; NULL for the default */
     char line[TVUI_MAX_LINES][TVUI_LINE_LEN];
     uint32_t color[TVUI_MAX_LINES];
     int nlines;
-    char note[TVUI_LINE_LEN];      /* message under the buttons */
+    int last_nlines;   /* detects direct ui.nlines changes for dynamic re-layout */
+    char note[TVUI_LINE_LEN]; /* message under the buttons */
     uint32_t note_color;
     tvui_button_t button[TVUI_MAX_BUTTONS];
     int nbuttons;
     int focus;
-    int armed;                     /* button waiting for its confirm press, or -1 */
+    int armed;         /* button waiting for its confirm press, or -1 */
     int mouse_x, mouse_y, mouse_shown, mouse_left;
-    int input_devices;             /* bit 0 pad, 1 keyboard, 2 mouse: shown in the help line */
+    int input_devices; /* bit 0 pad, 1 keyboard, 2 mouse: shown in the help line */
     /* Layout of the last draw, used for mouse hits and up/down moves. */
     int w, h;
     int bx[TVUI_MAX_BUTTONS], by[TVUI_MAX_BUTTONS], bw[TVUI_MAX_BUTTONS], bh[TVUI_MAX_BUTTONS];
@@ -71,21 +67,17 @@ typedef struct {
 #define TVUI_DEV_MOUSE 4
 
 void tvui_init(tvui_t *u, const char *title);
-int tvui_add_button(tvui_t *u, const char *label, char key, int confirm);
+int  tvui_add_button(tvui_t *u, const char *label, char key, int confirm);
 void tvui_set_label(tvui_t *u, int id, const char *label);
-/* Sets line i (0-based; lines after the last set one are dropped by tvui_set_nlines). */
 void tvui_set_line(tvui_t *u, int i, uint32_t color, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
-void tvui_set_note(tvui_t *u, uint32_t color, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+void tvui_set_note(tvui_t *u, uint32_t color, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 /* Input. Each returns the id of the button that was pressed, or -1. */
 int tvui_key(tvui_t *u, int key);
 int tvui_mouse(tvui_t *u, int dx, int dy, int left_down);
 
 void tvui_draw(tvui_t *u, const tvui_canvas_t *c);
-/* Note that an input device was used (TVUI_DEV_*); the help line lists them. */
 void tvui_seen(tvui_t *u, int dev);
-
-/* Map a USB HID keyboard usage code (both consoles' keyboards report these)
- * to a tvui key, or 0. `shift` selects BackTab for Tab. */
-int tvui_from_hid(uint8_t usage, int shift);
+int  tvui_from_hid(uint8_t usage, int shift);

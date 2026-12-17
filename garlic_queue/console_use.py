@@ -8,6 +8,7 @@ What counts, per console named in the call:
   calls          every call, whether it worked or not (failed_calls counts the ones that didn't)
   instructions   instructions the console ran: exec is 1; record and compare are cases x the instructions matched
                  (--op pattern and --imm, as the client picks them); compare-all is cases x the whole table
+                 cases (a batch file) is its number of cases
   sweep_cases    sweep: cases per instruction x the instructions matched (millions at a time, so kept apart)
 A selftest counts as a call only. A call that failed adds no instructions: how far it got isn't known.
 """
@@ -76,6 +77,8 @@ def work_of(command, args, table=None):
     for which in used:
         if command == "exec":
             work[which] = (1, 0)
+        elif command == "cases":            # a batch file: --cases says how many lines it has
+            work[which] = (max(0, _number(_option(args, "--cases"), 0)), 0)
         elif command == "record":
             work[which] = (cases * ops_matched(table, which, pattern, imm), 0)
         elif command == "replay":           # a sweep's cases run one by one: --count instructions per op

@@ -1,33 +1,10 @@
 """The window's Schedules tab: hands-off jobs that write a status file (docs/JOB-STATUS.md), one panel each.
 
-Owner 2026-12-08, about a nightly decompile job that sends work to the model servers by itself: "Make sure it's
-included in the garlic-queue gui", "Any other details you think would help would be great." So each panel shows the
-job's state, schedule, what it works on and with which server, its counts and pass rate (overall, per part of the work
-and per day and server), the latest failures with their reasons, its ETA, queue, free disk space, when its summary
-was last read and the summary itself, plus the servers' own health and heat from this window.
-
-Owner, same day: "Make sure the garlic queue has a clear test builds button." and "Make robust rules for it." So a
-job that names a `test_file` gets a big "Test build now" button: it asks the job for a test build by making that one
-request file, and the job runs its own fixed, sandboxed test and reports back in its status (`test`).
-
-Safety rules this file keeps (docs/JOB-STATUS.md, section 3, lists the job's half):
-- It reads only the status file and the summary it names, and only inside the status file's folder.
-- It writes or removes only two files the status names, in that folder: the stop file (Stop makes it, Start removes
-  it) and the test request file (Test build now makes it, Withdraw removes it). Neither may be a link, the status
-  file, the summary or each other, and the folder they're in must stay inside the status file's folder.
-- A request file holds one fixed line and nothing the job may run; it's made only if it isn't there (never
-  overwritten), and Withdraw removes only a file this window made (its first line says so).
-- Test build now is off while the job is stopped or paused (the stop file wins), while a request waits or a test
-  runs, while the status file isn't being updated (nobody would take the request), and for a minute after a press.
-- Nothing in a status file is ever run, and the window starts no program for a job. The one program it starts is
-  `crontab -l`, read-only, at most once a minute and only for a status that names `install.cron_marker`, to see
-  whether the job's cron line is there; its output is never shown or kept.
-
-Coordinator 2026-12-08, about the decomp scheduler parked until its cron line is installed: show "waiting for cron
-install" with the exact install command, and count the job's load on the model servers. So a job may name its
-install command (`install`), shown with a Copy button and never run, and the servers it uses (`load`); the panel
-then shows what each of those servers is answering right now, for this job and for other programs, from the same
-activity files the Models tab reads (every program sharing the slots folder writes them).
+Safety rules this file keeps (docs/JOB-STATUS.md, section 3):
+- Reads only the status file and the summary it names, and only inside the status file's folder.
+- Writes or removes only two files the status names, in that folder: the stop file and the test request file.
+- Never follows symlinks, never overwrites, never runs commands from the status file.
+- Checks `crontab -l` read-only on a background thread (never blocks the UI main thread), at most once a minute.
 """
 from __future__ import annotations
 
@@ -42,25 +19,22 @@ from pathlib import Path
 
 REFRESH_MS = 5000
 STATES = {"running": "ok", "idle": "ok", "waiting": "wait", "paused": "warn", "stopped": "warn", "error": "bad"}
-NOT_UPDATING_MIN = 900          # seconds: never call a file stale sooner than this
+NOT_UPDATING_MIN = 900
 SUMMARY_LINES = 60
 RATE_DAYS = 7
 FAILURES_SHOWN = 10
-TEST_COOLDOWN = 60              # seconds between two presses of Test build now
-TEST_NOT_TAKEN_MIN = 900        # seconds: a request no job took for this long (and 2x its every_seconds) is flagged
+TEST_COOLDOWN = 60
+TEST_NOT_TAKEN_MIN = 900
 REQUEST_MARK = "test build requested from the garlic-queue window"
 TEST_BUSY = ("queued", "running")
 TEST_DONE = ("passed", "failed", "error", "refused", "cancelled")
 INSTALL_WAITING = "waiting for cron install"
-CRON_RECHECK = 60               # seconds a crontab answer is believed
-CRON_TIMEOUT = 5                # seconds `crontab -l` may take
+CRON_RECHECK = 60
+CRON_TIMEOUT = 5
 LOAD_SERVERS_SHOWN = 8
 
 
-# ---------------------------------------------------------------- reading (no Tk: tested on their own)
-
 def parse_time(text):
-    """An ISO 8601 time as an aware datetime (UTC when it has no offset), or None."""
     if not isinstance(text, str) or not text.strip():
         return None
     value = re.sub(r"(\.\d{6})\d+", r"\1", text.strip()).replace("Z", "+00:00")
@@ -87,7 +61,6 @@ def ago(seconds):
 
 
 def when_words(text, now=None):
-    """"in 8 min", "12 min ago" or the text as it is when it isn't a time."""
     when = parse_time(text)
     if when is None:
         return str(text or "")
@@ -97,7 +70,6 @@ def when_words(text, now=None):
 
 
 def read_status(path):
-    """(data, problem): the status file as a dict, or None and why not."""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -117,7 +89,6 @@ def read_status(path):
 
 
 def inside(folder, name):
-    """folder/name when `name` is a plain relative path that stays inside `folder`, else None."""
     if not isinstance(name, str) or not name.strip():
         return None
     rel = Path(name.strip())
@@ -133,9 +104,6 @@ def inside(folder, name):
 
 
 def own_file(folder, name):
-    """folder/name for a file this window may make or remove: a plain relative name whose folder stays inside
-    `folder`, that isn't a link (a link could point Start or Withdraw at another file). The path is returned
-    unresolved, so removing it removes that name and never what a link points to. None when it isn't safe."""
     if not isinstance(name, str) or not name.strip():
         return None
     rel = Path(name.strip())
@@ -152,18 +120,21 @@ def own_file(folder, name):
     return target
 
 
+def same_file(a, b):
+    if a is None or b is None:
+        return False
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return False
+
+
 def stop_path(status_path, data):
     folder = Path(status_path).parent
     path = own_file(folder, (data or {}).get("stop_file"))
     if path is None or same_file(path, status_path) or same_file(path, summary_path(status_path, data)):
         return None
     return path
-
-
-def same_file(a, b):
-    if a is None or b is None:
-        return False
-    return Path(a).resolve() == Path(b).resolve()
 
 
 def summary_path(status_path, data):
@@ -180,8 +151,6 @@ def rate(passed, tried):
 
 
 def state_line(data, now=None, installed=None):
-    """(level, words) for the panel's top line: ok, wait, warn or bad. `installed` False (the job's cron line isn't
-    there) puts "waiting for cron install" first: until then nothing runs the job, whatever its old file says."""
     if installed is False:
         updated = parse_time(data.get("updated"))
         words = INSTALL_WAITING
@@ -203,7 +172,6 @@ def state_line(data, now=None, installed=None):
 
 
 def detail_lines(data, now=None):
-    """The panel's lines of text, in order."""
     now = now or utc_now()
     out = []
     plan = [str(data["schedule"])] if data.get("schedule") else []
@@ -254,7 +222,6 @@ def detail_lines(data, now=None):
 
 
 def group_rows(data):
-    """[(name, done, passed, failed, remaining, pass rate)] for the per-part table."""
     rows = []
     for g in data.get("groups") or []:
         if not isinstance(g, dict):
@@ -268,7 +235,6 @@ def group_rows(data):
 
 
 def rate_rows(data, days=RATE_DAYS):
-    """[(day, server, tried, passed, pass rate)] for the last `days` days present, newest first."""
     good = [r for r in data.get("rates") or [] if isinstance(r, dict) and r.get("day")]
     keep = sorted({str(r["day"]) for r in good}, reverse=True)[:days]
     rows = [(str(r["day"]), str(r.get("server", "")), number(r.get("tried")), number(r.get("passed")))
@@ -279,7 +245,6 @@ def rate_rows(data, days=RATE_DAYS):
 
 
 def failure_lines(data, now=None, limit=FAILURES_SHOWN):
-    """The latest failures, one line each, newest first."""
     out = []
     for r in data.get("recent") or []:
         if not isinstance(r, dict) or str(r.get("result", "failed")).lower() in ("passed", "pass", "ok"):
@@ -288,7 +253,7 @@ def failure_lines(data, now=None, limit=FAILURES_SHOWN):
         head = when.astimezone().strftime("%m-%d %H:%M") if when else ""
         bits = [b for b in (str(r.get("item") or ""), str(r.get("reason") or r.get("result") or "failed"),
                             f"on {r['server']}" if r.get("server") else "") if b]
-        out.append((head + "  " if head else "") + " · ".join(bits))
+        out.append((head + " " if head else "") + " · ".join(bits))
         if len(out) >= limit:
             break
     return out
@@ -307,10 +272,7 @@ def summary_text(status_path, data, lines=SUMMARY_LINES):
     return "\n".join(head)
 
 
-# ---------------------------------------------------------------- install and load
-
 def install_info(data):
-    """{"command": words, "cron_marker": text} from the status's `install`, only the parts that are plain text."""
     raw = (data or {}).get("install")
     if not isinstance(raw, dict):
         return {}
@@ -323,9 +285,6 @@ def install_info(data):
 
 
 def cron_has(marker, run=None, which=shutil.which):
-    """True when this user's crontab has an active (not commented-out) line holding `marker`, False when it hasn't
-    or there's no crontab yet, None when it can't be told (no crontab program, as on Windows, or it failed). Runs
-    only `crontab -l`, which reads and changes nothing; the output is used for this check and dropped."""
     if not isinstance(marker, str) or not marker.strip():
         return None
     if os.name == "nt" or which("crontab") is None:
@@ -346,21 +305,15 @@ def cron_has(marker, run=None, which=shutil.which):
 
 
 def install_line(data, installed):
-    """The panel's install line: the command to run once while the cron line is missing, a gentler line when it
-    can't be checked, nothing once it's installed or the job names no command."""
     command = install_info(data).get("command")
     if not command or installed is True:
         return ""
     if installed is False:
-        return f"Install it once (copy this into a terminal and run it; this window never runs it):\n    {command}"
-    return f"If it isn't installed yet, run this once in a terminal:\n    {command}"
+        return f"Install it once (copy this into a terminal and run it; this window never runs it):\n  {command}"
+    return f"If it isn't installed yet, run this once in a terminal:\n  {command}"
 
 
 def load_lines(data, titles, activity_of=None, now=None):
-    """Lines on the job's load on your model servers: the servers it says it uses (its `load`), then what each of
-    them is answering right now, for this job (requests whose sender holds its `load.sender`) and for other
-    programs. `titles` maps a server's settings name ("main", or NAME of [servers.NAME]) to the name people see;
-    `activity_of(name)` gives that server's activity record (server_activity.load)."""
     load = (data or {}).get("load")
     if not isinstance(load, dict):
         return []
@@ -387,7 +340,7 @@ def load_lines(data, titles, activity_of=None, now=None):
             continue
         try:
             record = activity_of(name) or {}
-        except Exception:  # noqa: BLE001 - an odd activity file must not stop the panel
+        except Exception:  # noqa: BLE001
             record = {}
         working = [w for w in record.get("working") or [] if isinstance(w, dict)]
         if not working:
@@ -410,7 +363,6 @@ def stamp(now=None):
 
 
 def make_new(path, line):
-    """Makes `path` holding one line, only if nothing is there (never overwrites, never follows a link)."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -418,7 +370,6 @@ def make_new(path, line):
 
 
 def set_stopped(status_path, data, stopped):
-    """Creates (Stop) or removes (Start) the job's stop file. Returns a sentence saying what happened."""
     path = stop_path(status_path, data)
     if path is None:
         return "This job didn't name a stop file inside its folder, so it can't be stopped from here."
@@ -436,10 +387,7 @@ def set_stopped(status_path, data, stopped):
         return f"Couldn't change {path.name}: {type(e).__name__}: {e}"
 
 
-# ---------------------------------------------------------------- the test build button
-
 def test_request_path(status_path, data):
-    """The job's test request file, or None when the job takes no requests or names an unsafe file."""
     path = own_file(Path(status_path).parent, (data or {}).get("test_file"))
     if path is None:
         return None
@@ -471,7 +419,6 @@ def not_updating(data, now=None):
 
 
 def test_blocked(status_path, data, now=None, last_press=None, installed=None):
-    """Why Test build now is off right now (a sentence), or None when it may be pressed."""
     path = test_request_path(status_path, data)
     if path is None:
         if (data or {}).get("test_file"):
@@ -499,7 +446,6 @@ def test_blocked(status_path, data, now=None, last_press=None, installed=None):
 
 
 def test_line(status_path, data, now=None):
-    """One line about test builds for the panel, or "" for a job that takes no requests."""
     now = now or utc_now()
     path = test_request_path(status_path, data)
     t = test_info(data)
@@ -525,8 +471,8 @@ def test_line(status_path, data, now=None):
         bits = [f"last one {state}"]
         if finished is not None:
             bits.append(when_words(t["finished"], now))
-            if started is not None and finished >= started:
-                bits.append(f"took {ago((finished - started).total_seconds())}")
+        if started is not None and finished >= started:
+            bits.append(f"took {ago((finished - started).total_seconds())}")
         if t.get("result"):
             bits.append(str(t["result"]))
         if t.get("reason"):
@@ -540,7 +486,6 @@ def test_line(status_path, data, now=None):
 
 
 def request_test(status_path, data, now=None, last_press=None, installed=None):
-    """Asks the job for a test build by making its request file. (made, sentence)."""
     why_not = test_blocked(status_path, data, now, last_press, installed)
     if why_not:
         return False, why_not
@@ -555,12 +500,13 @@ def request_test(status_path, data, now=None, last_press=None, installed=None):
 
 
 def withdraw_test(status_path, data):
-    """Removes a request this window made that the job hasn't taken yet. Returns a sentence."""
     path = test_request_path(status_path, data)
     if path is None or not path.exists():
         return "No test build request is waiting."
     try:
-        with open(path, "rb") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as f:
             head = f.read(200).decode("utf-8", errors="replace")
         if not head.startswith(REQUEST_MARK):
             return f"{path.name} wasn't made by this window, so it's left alone."
@@ -572,21 +518,28 @@ def withdraw_test(status_path, data):
     return "Test build request withdrawn."
 
 
-# ---------------------------------------------------------------- the tab
+def _portable_entry(path, settings_file):
+    """Stores a relative path if `path` sits inside the settings file's folder so portable folders move cleanly."""
+    if not settings_file:
+        return str(path)
+    try:
+        rel = Path(path).resolve().relative_to(Path(settings_file).resolve().parent)
+        return rel.as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
 
 def build(parent, settings_now, colors, settings_file=None, state_of=None):
-    """The tab. `settings_now()` gives the current settings, `settings_file` is where Add saves status_files, and
-    `state_of(key)` (optional) gives a server's (level, words) from the status bar, as on the Models tab."""
     import threading
     import tkinter as tk
     from tkinter import filedialog, ttk
     from . import server_activity
-    from .gui import LIGHT_COLORS, open_file, scroll_area, set_text, text_box
+    from .gui import LIGHT_COLORS, open_file, scroll_area, set_text, text_box, wrap_labels
     from .models_tab import servers_of
     from .pool import activity_folder
 
     outer, frame = scroll_area(parent, colors, padding=14)
-    ttk.Label(frame, text="Hands-off jobs: what each one is doing", style="Heading.TLabel").pack(anchor="w")
+    ttk.Label(frame, text="Hands-off jobs: what each one is doing", style="Title.TLabel").pack(anchor="w")
     ttk.Label(frame, wraplength=760, justify="left", style="Muted.TLabel",
               text="Jobs that run by themselves (a nightly job sending work to your model servers, for example) "
                    "show up here when they write a status file (docs/JOB-STATUS.md). This tab only reads it. Stop "
@@ -598,21 +551,20 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
     holder = ttk.Frame(frame)
     holder.pack(fill="both", expand=True)
     added = []
-    panels = {}           # str(path) -> widgets
+    removed = set()
+    panels = {}
     shown = {"paths": None}
     level_color = {"ok": LIGHT_COLORS["ok"], "warn": LIGHT_COLORS["warn"], "bad": LIGHT_COLORS["bad"]}
-    cron_seen = {}        # cron marker -> {"at": when last asked, "result": True/False/None, "asking": bool}
+    cron_seen = {}
 
     def installed_now(data):
-        """Whether the job's cron line is there (cron_has), asked at most once a minute: the first time at once,
-        later in the background so a slow crontab never holds the window."""
+        """Non-blocking background check of `crontab -l` (never freezes the Tk UI thread)."""
         marker = install_info(data).get("cron_marker")
         if not marker:
             return None
         seen = cron_seen.setdefault(marker, {"at": None, "result": None, "asking": False})
-        if seen["at"] is None:
-            seen["result"], seen["at"] = cron_has(marker), time.monotonic()
-        elif time.monotonic() - seen["at"] > CRON_RECHECK and not seen["asking"]:
+        due = seen["at"] is None or (time.monotonic() - seen["at"] > CRON_RECHECK)
+        if due and not seen["asking"]:
             seen["asking"] = True
 
             def ask():
@@ -620,7 +572,6 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
                     seen["result"] = cron_has(marker)
                 finally:
                     seen["at"], seen["asking"] = time.monotonic(), False
-
             threading.Thread(target=ask, daemon=True).start()
         return seen["result"]
 
@@ -628,12 +579,23 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         try:
             s = settings_now()
             paths = list(s.status_paths)
-        except Exception:  # noqa: BLE001 - a settings problem shows on the Connect tab
+        except Exception:  # noqa: BLE001
             paths = []
         for p in added:
             if p not in paths:
                 paths.append(p)
-        return paths
+        return [p for p in paths if str(p) not in removed]
+
+    def _save_paths(paths):
+        if not settings_file:
+            return
+        try:
+            from . import config
+            entries = [_portable_entry(p, settings_file) for p in paths]
+            config.set_value_in_file(settings_file, "status_files", entries)
+            note.configure(text=f"Saved in {Path(settings_file).name}.")
+        except OSError as e:
+            note.configure(text=f"Updated view, but couldn't save: {type(e).__name__}: {e}")
 
     def on_add():
         name = filedialog.askopenfilename(title="A job's status file", filetypes=[("Status file", "*.json"),
@@ -641,15 +603,17 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         if not name:
             return
         path = Path(name)
+        removed.discard(str(path))
         if path not in paths_now():
             added.append(path)
-        if settings_file:
-            try:
-                from . import config
-                config.set_value_in_file(settings_file, "status_files", [str(p) for p in paths_now()])
-                note.configure(text=f"Saved in {Path(settings_file).name}.")
-            except OSError as e:
-                note.configure(text=f"Shown now, but not saved: {type(e).__name__}: {e}")
+        _save_paths(paths_now())
+        refresh(again=False)
+
+    def on_remove(path):
+        removed.add(str(path))
+        if path in added:
+            added.remove(path)
+        _save_paths(paths_now())
         refresh(again=False)
 
     ttk.Button(bar, text="Add a status file...", command=on_add).pack(side="left")
@@ -658,7 +622,7 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
     empty = ttk.Label(holder, wraplength=740, justify="left",
                       text="No job is watched yet. A job writes a small status.json (docs/JOB-STATUS.md says what's "
                            "in it); add it with the button above, or list it in your settings:\n"
-                           "    status_files = [\"C:/jobs/decompile/status.json\"]")
+                           "  status_files = [\"path/to/status.json\"]")
 
     def table(box, columns, height):
         tree = ttk.Treeview(box, columns=columns, show="headings", height=height)
@@ -679,10 +643,10 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         title = tk.Label(top, text=path.name, background=colors["panel"], foreground=colors["fg"],
                          font=("TkDefaultFont", 11, "bold"))
         title.pack(side="left", padx=(4, 10))
+        ttk.Button(top, text="Remove", command=lambda p=path: on_remove(p)).pack(side="right")
         state = tk.Label(top, text="", background=colors["panel"], foreground=colors["muted"], anchor="w",
-                         justify="left", wraplength=560)
+                         justify="left", wraplength=520)
         state.pack(side="left", fill="x", expand=True)
-        # Shown only while the job's install command still has to be run once (install_line).
         installrow = tk.Frame(box, background=colors["panel"])
         installwords = tk.Label(installrow, text="", background=colors["panel"], foreground=colors["fg"],
                                 anchor="w", justify="left", wraplength=740)
@@ -728,7 +692,7 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
                 box.clipboard_clear()
                 box.clipboard_append(command)
                 said.configure(text="Install command copied: paste it in a terminal and run it once. This window "
-                                    "never runs it.")
+                               "never runs it.")
             except tk.TclError as e:
                 said.configure(text=f"Couldn't copy it ({e}); select the command and copy it by hand.")
 
@@ -767,9 +731,14 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         ttk.Button(buttons, text="Open summary", command=open_summary).pack(side="left", padx=(12, 0))
         ttk.Button(buttons, text="Open folder", command=lambda: open_file(path.parent)).pack(side="left", padx=(6, 0))
         said.pack(side="left", padx=10, fill="x", expand=True)
+        wrap_labels(box)
         return widgets
 
     def fill_tree(tree, rows):
+        sig = [tuple(r) for r in rows]
+        if getattr(tree, "_rows_sig", None) == sig:
+            return
+        tree._rows_sig = sig
         tree.delete(*tree.get_children())
         for r in rows:
             tree.insert("", "end", values=r)
@@ -792,12 +761,22 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
             words.append(f"{title}: {text or level}")
         return "Servers: " + " · ".join(words) if words else ""
 
+    def _compact_status_meta(raw_d):
+        # SCHEDULES_MEM_CAP_V1: keep only small control fields in RAM, not 2 MB JSON blobs
+        if not isinstance(raw_d, dict):
+            return None
+        return {
+            k: raw_d[k]
+            for k in ("stop_file", "test_file", "install", "state", "state_reason", "every_seconds", "updated", "test", "summary")
+            if k in raw_d
+        }
+
     def show(path, w):
         data, problem = read_status(path)
         if data is None and w["data"] is not None and "first status file" not in problem:
-            data = w["data"]                       # keep the last good view while it's being rewritten
+            data = w["data"]
             problem = f"{problem}; showing the last good one"
-        w["data"] = data
+        w["data"] = _compact_status_meta(data)
         if data is None:
             w["dot"].configure(foreground=colors["muted"])
             w["title"].configure(text=path.name)
@@ -844,7 +823,7 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         place(w, w["fails"], bool(f))
         try:
             s_now = settings_now()
-        except Exception:  # noqa: BLE001 - a settings problem shows on the Connect tab
+        except Exception:  # noqa: BLE001
             s_now = None
         load, sw = [], ""
         if s_now is not None:
@@ -854,7 +833,7 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
                           for key, title, _model, planned in servers_of(s_now) if not planned}
                 folder = activity_folder(s_now)
                 load = load_lines(data, titles, lambda name: server_activity.load(folder, name))
-            except Exception:  # noqa: BLE001 - the server lines are extras; never stop the panel for them
+            except Exception:  # noqa: BLE001
                 pass
         server_text = "\n".join(load + ([sw] if sw else []))
         w["servers"].configure(text=server_text)
@@ -875,7 +854,13 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
         line = test_line(path, data)
         w["testwords"].configure(text="\n".join(x for x in (line, why_not and f"Off: {why_not}") if x))
 
+    sched_first = [True]
+
     def refresh(again=True):
+        if again and not sched_first[0] and not outer.winfo_ismapped():
+            frame.after(REFRESH_MS, refresh)
+            return
+        sched_first[0] = False
         paths = paths_now()
         keys = [str(p) for p in paths]
         if keys != shown["paths"]:
@@ -887,14 +872,14 @@ def build(parent, settings_now, colors, settings_file=None, state_of=None):
                 panels[str(p)]["box"].pack(fill="x", pady=(0, 10))
                 panels[str(p)]["buttons"].pack(fill="x", padx=10, pady=(0, 10))
             shown["paths"] = keys
-            if paths:
-                empty.pack_forget()
-            else:
-                empty.pack(anchor="w")
+        if paths:
+            empty.pack_forget()
+        else:
+            empty.pack(anchor="w")
         for p in paths:
             try:
                 show(p, panels[str(p)])
-            except Exception as e:  # noqa: BLE001 - one odd status file must not stop the tab
+            except Exception as e:  # noqa: BLE001
                 panels[str(p)]["state"].configure(text=f"can't show it: {type(e).__name__}: {e}")
         if again:
             frame.after(REFRESH_MS, refresh)

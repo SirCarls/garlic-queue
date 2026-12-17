@@ -16,7 +16,7 @@ import webbrowser
 from tkinter import filedialog, messagebox
 
 from builder_auth import AuthError, AuthManager
-from ps3_oracle_core import BT_ADDR_RE, LOCAL_STATE, BuilderBackend, ensure_local_state_dirs, new_api_key
+from ps3_oracle_core import BT_ADDR_RE, LOCAL_STATE, BuilderBackend, ensure_local_state_dirs, is_lan_ipv4, new_api_key
 
 BG, PANEL, FIELD, BORDER = "#0d1117", "#161b22", "#0b0f14", "#30363d"
 FG, MUTED, GREEN, BLUE, RED, AMBER = "#e6edf3", "#8b949e", "#22c55e", "#2563eb", "#f87171", "#f59e0b"
@@ -277,7 +277,10 @@ class Wizard:
                     continue
                 if self.paused.get(which) == self.b.console_ident(which):
                     continue  # this key was refused: don't keep knocking with it (it would stay locked out)
-                st = self.b.console_status(which)
+                try:
+                    st = self.b.console_status(which)
+                except Exception:
+                    st = {"state": "offline", "ident": self.b.console_ident(which)}
                 if st["state"] in ("wrong-key", "locked"):
                     self.paused[which] = st["ident"]
                 else:
@@ -425,8 +428,8 @@ class Wizard:
                 self.status.set("Found: " + " and ".join(names) + ". Settings filled in.")
             elif found["unknown"]:
                 messagebox.showwarning("Wrong key", "A console answered but didn't accept the key in Settings.\n\n"
-                                       "The key is built into the console program: copy it from the program's "
-                                       "TV screen, or rebuild and reinstall.", parent=self.root)
+                                       "The key is built into the console program and never shown on the TV: "
+                                       "rebuild and reinstall the console program.", parent=self.root)
             elif found.get("busy"):
                 messagebox.showinfo("Console busy", "A console answered but was too busy to say which one it is "
                                     "(another program is using it).\n\nPress Find my consoles again in a moment.",
@@ -643,14 +646,23 @@ class Wizard:
                        "2. On the 360, with the stick plugged in, start XeLL: Peer Pressure: power on with the eject\n"
                        "    button. Bad Update: start it, then open XeLL Launch. RGH/JTAG: boot XeLL.\n"
                        "3. XeLL starts the oracle; the TV shows its address and board model.", fg=MUTED).pack(anchor="w")
+            def confirm_usb(title, fn):
+                def go():
+                    stick = self.v["x360_usb"].get().strip()
+                    if not stick:
+                        messagebox.showerror("Pick a USB stick", "Set the USB stick folder in Settings first.", parent=self.root)
+                        return
+                    if messagebox.askyesno(title, f"{title} on this FAT32 USB stick?\n\n{stick}", parent=self.root):
+                        self.run(fn, self.cfg())
+                return go
             self.busy_button(box, "Put Peer Pressure on the stick (first time only)",
-                             self.act(self.b.action_x360_softmod_usb)).pack(anchor="w", pady=(8, 0))
+                             confirm_usb("Put Peer Pressure on stick", self.b.action_x360_softmod_usb)).pack(anchor="w", pady=(8, 0))
             tk.Checkbutton(box, text="This 360 is a 360 E (for the Bad Update stick)", variable=self.x360_is_e,
                            bg=PANEL, fg=FG, selectcolor=PANEL, activebackground=PANEL, activeforeground=FG
                            ).pack(anchor="w", pady=(8, 0))
             self.busy_button(box, "Or: make the Bad Update stick (from x360/badupdate/)",
-                             self.act(self.b.action_x360_badupdate_usb)).pack(anchor="w", pady=(4, 0))
-            self.busy_button(box, "Copy to USB stick", self.act(self.b.action_x360_deploy), GREEN
+                             confirm_usb("Make the Bad Update stick", self.b.action_x360_badupdate_usb)).pack(anchor="w", pady=(4, 0))
+            self.busy_button(box, "Copy to USB stick", confirm_usb("Copy xenon.elf to stick", self.b.action_x360_deploy), GREEN
                              ).pack(anchor="w", pady=(8, 0))
 
     def page_test(self):
@@ -677,12 +689,16 @@ class Wizard:
                                  lambda w=which: self.run(self.b.action_speedtest, self.cfg(), w)).pack(side="left", padx=(0, 8))
         row2 = tk.Frame(box, bg=PANEL)
         row2.pack(anchor="w", pady=(10, 0))
+        def open_console_page(ip_key, port_key):
+            ip, port = self.v[ip_key].get().strip(), self.v[port_key].get().strip()
+            if not is_lan_ipv4(ip) or not port.isdigit() or not (1024 <= int(port) <= 65535):
+                messagebox.showwarning("Invalid address", "Enter a private LAN IPv4 address and valid port first.", parent=self.root)
+                return
+            webbrowser.open(f"http://{ip}:{port}/")
         if self.use_ps3.get():
-            button(row2, "Open PS3 page", lambda: webbrowser.open(
-                f"http://{self.v['ps3_ip'].get()}:{self.v['port'].get()}/")).pack(side="left", padx=(0, 8))
+            button(row2, "Open PS3 page", lambda: open_console_page("ps3_ip", "port")).pack(side="left", padx=(0, 8))
         if self.use_360.get():
-            button(row2, "Open 360 page", lambda: webbrowser.open(
-                f"http://{self.v['x360_ip'].get()}:{self.v['x360_port'].get()}/")).pack(side="left", padx=(0, 8))
+            button(row2, "Open 360 page", lambda: open_console_page("x360_ip", "x360_port")).pack(side="left", padx=(0, 8))
         self.busy_button(row2, "Export MCP tools", self.act(self.b.action_export_mcp)).pack(side="left")
         label(self.page, "More: tools/oracle_client.py records cases, exports Rust and C tables, and checks your own "
                          "emulator or recompiler against the hardware (see README.md).", fg=MUTED, wraplength=700

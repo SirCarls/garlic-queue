@@ -5,9 +5,9 @@ Wiring: two USB-to-TTL serial adapters (3.3 V), joined back to back. The console
 must have a Prolific PL2303 chip (USB id 067b:2303, often listed as "PL2303HX" or
 "PL2303TA"); the PC end can be any chip Linux supports.
 
-    console adapter TX  --[1 kΩ]-->  PC adapter RX
-    console adapter RX  <--[1 kΩ]--  PC adapter TX
-    console adapter GND -----------  PC adapter GND     (never connect the 5V / 3.3V / VCC pins)
+  console adapter TX --[1 kΩ]--> PC adapter RX
+  console adapter RX <--[1 kΩ]-- PC adapter TX
+  console adapter GND ----------- PC adapter GND (never connect the 5V / 3.3V / VCC pins)
 
 The 1 kΩ resistors in the TX wires make a wiring mistake harmless (at most ~3 mA flows).
 Set both adapters to 3.3 V. See "Wiring safely" in the README.
@@ -27,8 +27,8 @@ the console's web page, tools/oracle_client.py, the builder and the MCP bridge.
 The API key is still required and checked by the console. Nothing here touches
 the network beyond this PC's own loopback address.
 
-    python3 tools/usb_bridge.py --serial /dev/ttyUSB0 --port 8095
-    python3 tools/oracle_client.py selftest --x360 http://127.0.0.1:8095
+  python3 tools/usb_bridge.py --serial /dev/ttyUSB0 --port 8095
+  python3 tools/oracle_client.py selftest --x360 http://127.0.0.1:8095
 
 Your user needs access to the serial device (on most Linux systems: be in the
 "dialout" group, then log in again).
@@ -38,7 +38,7 @@ console (any plain, standard one; a cheap CSR8510 "Bluetooth 4.0" dongle,
 0a12:0001, is the safe pick). The TV shows its address once it is
 ready; the PC connects to it as an ordinary Bluetooth serial port, no pairing:
 
-    python3 tools/usb_bridge.py --bluetooth 00:1A:7D:DA:71:13 --port 8095
+  python3 tools/usb_bridge.py --bluetooth 00:1A:7D:DA:71:13 --port 8095
 
 This works on Linux and Windows with the PC's own Bluetooth (built in or a
 second USB adapter). If the PC asks for a PIN, it is the one on the TV.
@@ -88,7 +88,7 @@ class Link:
     def __init__(self, fd, ack_timeout: float = 0.5, retries: int = 10):
         self.fd = fd
         self.sock = fd if isinstance(fd, socket.socket) else None
-        self.dead = False   # the device went away (unplugged): a new Link is needed
+        self.dead = False  # the device went away (unplugged): a new Link is needed
         self.ack_timeout = ack_timeout
         self.retries = retries
         self.buf = bytearray()
@@ -188,9 +188,13 @@ class Link:
         while select.select([self.fd], [], [], 0)[0]:
             try:
                 if not (self.sock.recv(65536) if self.sock else os.read(self.fd, 65536)):
-                    break
+                    self.dead = True
+                    raise LinkError("serial port closed")
             except BlockingIOError:
                 break
+            except OSError as e:
+                self.dead = True
+                raise LinkError(f"serial read failed: {e}") from e
         self.buf.clear()
 
     # ---- protocol
@@ -202,15 +206,15 @@ class Link:
             while True:
                 f = self._read_frame(deadline)
                 if f is None:
-                    break                       # no answer: send again
+                    break  # no answer: send again
                 t, s, payload = f
                 mine = payload[:1] == bytes([self.tag])
                 if t == T_ACK and s == seq & 0xFF and mine:
                     return
                 if t == T_NAK and mine:
-                    break                       # damaged on the way: send again
+                    break  # damaged on the way: send again
                 if t in (T_RDATA, T_RLAST) and ftype == T_LAST and s == getattr(self, "tag", -1):
-                    early.append(f)             # the request arrived; its ACK was lost
+                    early.append(f)  # the request arrived; its ACK was lost
                     return
         raise LinkError("the console doesn't answer on the USB link (check the cable, the wiring and the baud rate)")
 
@@ -236,17 +240,17 @@ class Link:
         n = len(chunks)
         frames = [frame(T_LAST if k == n - 1 else T_DATA, self.tag + 1 + k, c) for k, c in enumerate(chunks)]
         seq_of = [(self.tag + 1 + k) & 0xFF for k in range(n)]
-        base = nxt = 0                  # first frame not yet acknowledged / next to send
-        sent = 0                        # frames sent at least once (an ACK can cover any of them)
+        base = nxt = 0  # first frame not yet acknowledged / next to send
+        sent = 0  # frames sent at least once (an ACK can cover any of them)
         window, good, stalls = 4, 0, 0
-        rewound_at = -1                 # base we last went back to on a NAK (ignore the NAKs that follow)
+        rewound_at = -1  # base we last went back to on a NAK (ignore the NAKs that follow)
         while base < n:
             while nxt < n and nxt - base < window:
                 self._write(frames[nxt])
                 nxt += 1
-                sent = max(sent, nxt)
+            sent = max(sent, nxt)
             f = self._read_frame(time.monotonic() + self.ack_timeout)
-            if f is None:               # nothing back: send again from the first unacknowledged frame
+            if f is None:  # nothing back: send again from the first unacknowledged frame
                 stalls += 1
                 if stalls > self.retries:
                     raise LinkError("the console doesn't answer on the USB link (check the cable, the wiring "
@@ -255,22 +259,22 @@ class Link:
                 continue
             t, s, payload = f
             if t in (T_ACK, T_NAK) and payload[:1] != bytes([self.tag]):
-                continue                # left over from an earlier request
+                continue  # left over from an earlier request
             ahead = (s - seq_of[base]) & 0xFF
             if t == T_ACK and ahead < sent - base:
-                base += ahead + 1       # cumulative: everything up to s arrived
+                base += ahead + 1  # cumulative: everything up to s arrived
                 nxt = max(nxt, base)
                 stalls = 0
                 good += ahead + 1
                 if good >= window:
                     window, good = min(16, window + 1), 0
             elif t == T_NAK and ahead <= sent - base:
-                base += ahead           # the console has everything before s; wants s next
+                base += ahead  # the console has everything before s; wants s next
                 nxt = max(nxt, base)
                 if base != rewound_at:
                     nxt, window, rewound_at, good = base, max(1, window // 2), base, 0
             elif t in (T_RDATA, T_RLAST) and s == self.tag:
-                early.append(f)         # the reply has started, so the whole request arrived
+                early.append(f)  # the reply has started, so the whole request arrived
                 return
 
     def _resend(self, first: int, count: int) -> None:
@@ -279,9 +283,9 @@ class Link:
 
     def _collect(self, pending: list, timeout: float) -> bytes:
         got: dict[int, bytes] = {}
-        total = None                    # known once the last frame arrives
+        total = None  # known once the last frame arrives
         give_up = time.monotonic() + timeout
-        wait = 2.0                      # before anything arrives: doubles, the console may be busy
+        wait = 2.0  # before anything arrives: doubles, the console may be busy
         quiet_until = time.monotonic() + wait
         while True:
             f = pending.pop(0) if pending else self._read_frame(min(quiet_until, give_up))
@@ -292,7 +296,7 @@ class Link:
                 if not got and total is None:
                     self._resend(0, 0xFFFF)
                     wait = min(wait * 2, 60.0)
-                else:                       # ask only for what is missing
+                else:  # ask only for what is missing
                     end = total if total is not None else max(got) + 1
                     k = 0
                     while k < end:
@@ -304,7 +308,7 @@ class Link:
                             k += 1
                         self._resend(run, k - run)
                     if total is None:
-                        self._resend(end, 0xFFFF)   # and everything after the last one seen
+                        self._resend(end, 0xFFFF)  # and everything after the last one seen
                     wait = 0.3
                 quiet_until = now + wait
                 continue
@@ -449,7 +453,7 @@ def _handle(link: Link, conn: socket.socket, timeout: float) -> None:
 def listen_local(port: int) -> socket.socket:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", port))   # this PC only
+    srv.bind(("127.0.0.1", port))  # this PC only
     srv.listen(8)
     return srv
 
@@ -459,7 +463,7 @@ def serve_forever(srv: socket.socket, link: Link, timeout: float) -> None:
         try:
             conn, _ = srv.accept()
         except OSError:
-            return                  # closed
+            return  # closed
         threading.Thread(target=_handle, args=(link, conn, timeout), daemon=True).start()
 
 

@@ -208,11 +208,19 @@ Questions that name a specific thing (a place, a person, an event, a scientific 
 | Command | What it does |
 |---|---|
 | `garlic-queue wiki use "<file>"` | sets the `.zim` file and saves its location in your settings |
-| `garlic-queue wiki check` | checks that articles can be read, and says which reader is used |
+| `garlic-queue wiki check` | checks configured `.zim` archives / `wiki_dirs` and says which reader is used |
+| `garlic-queue wiki updates` | lists reachable `.zim` dumps and checks official Kiwix HTTPS mirrors for updates |
+| `garlic-queue wiki download <id_or_url> <dest>` | downloads an official Kiwix `.zim` dump safely with free-space & atomic checks |
 | `garlic-queue wiki get "Title"` | prints the start of an article (no model involved; `--chars` sets how much) |
 | `garlic-queue wiki search words` | lists article titles that match those words (`--limit` sets how many) |
 | `garlic-queue wiki off` | stops using the encyclopedia (the file stays where it is) |
 | `garlic-queue wiki get-reader` | downloads the optional libzim reader into garlic-queue's own folder |
+
+## Multiple ZIMs, StackOverflow, SMB / Network Shares & All-LLM Sharing
+
+- **Multiple Archives (`wiki_dirs`):** Put Wikipedia, StackOverflow, and StackExchange `.zim` files in any configured `wiki_dirs` folder (or add them via **Connect → Wiki / SMB / Downloads...**). `garlic-queue` merges article search cleanly across all reachable archives without re-sending duplicate passages.
+- **SMB / NAS / USB Shares (Read-Only):** Both Windows UNC paths (`\\server\share\Wikipedia_`) and already-open Linux GVFS shares (`smb://server/share/Wikipedia_`) are probed with a strict timeout so sleeping NAS drives never hang the UI. `garlic-queue` never stores SMB credentials or auto-mounts shares.
+- **Available to Every LLM (`auto_wiki_all_servers = true`):** Every configured model server (PS4 Garlic-LLM, laptops, and desktops) automatically receives the same compact `WIKI_LOOKUP:` helper when offline ZIMs are available.
 
 ## Changing settings (optional)
 

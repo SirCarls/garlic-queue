@@ -49,8 +49,8 @@ class LoaderTests(TempFolders):
 
     def test_default_folders(self):
         with mock.patch.dict("os.environ", {"GARLIC_QUEUE_HOME": str(self.tmp)}):
-            self.assertEqual(modules.modules_path(), self.tmp / "modules")
-            self.assertEqual(modules.default_folders(), [BUILTIN, self.tmp / "modules"])
+            self.assertEqual(modules.default_folders(), [BUILTIN, modules.EXTENDED, self.tmp / "modules"])
+            self.assertEqual(modules.default_folders(include_extended=False), [BUILTIN, self.tmp / "modules"])
 
     def test_user_file_replaces_builtin_and_name_order(self):
         shipped = self.folder("shipped", {"b.py": GOOD.format(about="shipped", word="BEE"),

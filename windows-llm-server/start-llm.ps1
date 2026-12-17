@@ -40,7 +40,7 @@ param(
     [switch]$NoPowerPlan,
     [switch]$RemovePowerPlanOnExit,
     [switch]$AutoRelaunch,
-    [ValidateRange(-1, 256)][int]$MaxCommitGB = 0,        # 0 = no cap (default); -1 = auto (model size + 6 GB); N = N GB.
+    [ValidateRange(-1, 256)][int]$MaxCommitGB = -1,       # -1 = auto safe RAM cap (<=55% iGPU / <=70% laptop GPU); 0 = no cap; N = N GB.
                                                           # On Windows (WDDM) GPU memory can count against this cap, so a cap
                                                           # can make cudaMalloc fail as if the card were full.
     [ValidateRange(0, 98304)][int]$VramCeilingMiB = 0,   # 0 = card memory minus about 8% (5650 on a 6 GB card)
@@ -58,6 +58,23 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
+$transcript = $false
+try { New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null; Start-Transcript -LiteralPath (Join-Path $LogsDir 'last-start.log') -Force | Out-Null; $transcript = $true } catch { }
+
+if ($env:GARLIC_MASTER_OFF -in @('1','true','yes') -or $env:GARLIC_SUITE_OFF -in @('1','true','yes') -or
+    (Test-Path -LiteralPath (Join-Path $LlmRoot 'MASTER_OFF')) -or
+    (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $LlmRoot) 'SUITE_OFF.flag'))) {
+    Write-Bad '[KILLSWITCH ON] Master Emergency OFF is active - refusing to start local LLM.'
+    if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
+    exit 3
+}
+
+$gpuAny = Get-AnyGpuInfo
+$HasNvidia = ($gpuAny.Backend -eq 'cuda')
+$ramInfo0 = Get-SystemRamInfo
+$MachineType = if (-not $HasNvidia -and $gpuAny.Backend -eq 'vulkan' -and $gpuAny.IsIntegrated) { 'laptop_igpu' }
+               elseif (-not $HasNvidia -and $gpuAny.Backend -eq 'cpu') { 'cpu' }
+               else { 'laptop_gpu' }
 
 # ------------------------------------------------------------------ profile definitions
 # Sampling and MTP values come from each model card:
@@ -89,18 +106,26 @@ if ($UseBest) {
     }
 }
 if ($VramCeilingMiB -eq 0) {
-    $gtot = Get-GpuStats
-    $VramCeilingMiB = if ($gtot -and $gtot.TotalMiB -gt 0) { [int]($gtot.TotalMiB * 0.92) } else { 5650 }
+    $gtot = if ($HasNvidia) { Get-GpuStats } else { $null }
+    $VramCeilingMiB = if ($gtot -and $gtot.TotalMiB -gt 0) { [int]($gtot.TotalMiB * 0.92) }
+                      elseif (-not $HasNvidia -and $ramInfo0.TotalMiB -gt 0) { [int]($ramInfo0.TotalMiB * 0.50) }
+                      else { 5650 }
 }
 $cfg = $ProfileCfg[$Profile]
 if ($MaxCommitGB -lt 0) {
-    # The CUDA runtime commits host memory in proportion to what it puts on the GPU, so a fixed small cap
-    # makes bigger models fail as if the GPU were full. Size the cap to the model instead.
     $mf = Join-Path $ModelsDir $ModelCatalog[$Profile].File
     $mGB = if (Test-Path -LiteralPath $mf) { [math]::Ceiling((Get-Item -LiteralPath $mf).Length / 1GB) } else { 6 }
-    $ramGB = 16
-    try { $ramGB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) } catch { }
-    $MaxCommitGB = [int][math]::Max(6, [math]::Min($mGB + 6, [math]::Floor($ramGB * 0.75)))
+    $ramGB = if ($ramInfo0.TotalMiB -gt 0) { [math]::Floor($ramInfo0.TotalMiB / 1024) } else { 16 }
+    $frac = if ($MachineType -in @('laptop_igpu', 'cpu')) { 0.55 } else { 0.72 }
+    $MaxCommitGB = [int][math]::Max(4, [math]::Min($mGB + 6, [math]::Floor($ramGB * $frac)))
+}
+if ($ramInfo0.FreeMiB -gt 0 -and $ramInfo0.FreeMiB -lt 2500 -and ($ContextSize -eq 0 -or $ContextSize -gt 8192)) {
+    Write-Note "Low free RAM ($($ramInfo0.FreeMiB) MiB free): clamping context to <= 8192 tokens."
+    $ContextSize = 8192
+}
+if ($ramInfo0.TotalMiB -gt 0 -and $ramInfo0.TotalMiB -le 9000 -and ($ContextSize -eq 0 -or $ContextSize -gt 4096)) {
+    Write-Note "System RAM <= 8 GB: clamping context to 4096 tokens."
+    $ContextSize = 4096
 }
 if ($GpuLayers -ge 0) { $cfg.AutoNgl = $false; $cfg.StartNgl = $GpuLayers }
 $ctx     = if ($ContextSize -gt 0) { $ContextSize } else { $cfg.Ctx }
@@ -425,7 +450,7 @@ if ((Test-OnBattery) -and -not $AllowBattery) {
     Write-Bad 'This laptop is on battery. Plug it in, then start again (the AI drains a battery fast and heats the laptop).'
     exit 1
 }
-$g0 = Get-GpuStats
+$g0 = if ($HasNvidia) { Get-GpuStats } else { $null }
 if ($g0) {
     $free = $g0.TotalMiB - $g0.UsedMiB
     Write-Ok ("GPU memory before start: {0} MiB used of {1} MiB ({2} MiB free)" -f $g0.UsedMiB, $g0.TotalMiB, $free)
@@ -439,64 +464,102 @@ if ($g0) {
         } catch { }
         Write-Host '      (close games, browsers with hardware acceleration, or other AI tools, then start again)'
     }
+} elseif (-not $HasNvidia) {
+    Write-Ok ("Running in {0} mode ({1}); watching system RAM & ACPI thermal zone." -f $gpuAny.Backend, $gpuAny.Name)
 }
-if (-not (Get-GpuStats)) { Write-Bad 'nvidia-smi is not answering; the thermal watchdog cannot run, so the server will not start.'; exit 1 }
-$freeRamGB = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 1)
+$freeRamGB = [math]::Round($ramInfo0.FreeMiB / 1024, 1)
 if ($Profile -eq 'Deep27B' -and $freeRamGB -lt 4) { Write-Note "Only $freeRamGB GB RAM free. Close browsers/IDEs before running Deep27B." }
 $ApiKey = Read-ApiKey
 
 # ------------------------------------------------------------------ watchdog
 $TL = Get-GpuTempLimits
+function Write-ThermalJson([int]$TempC, [int]$PausePct, [string]$State, $GpuSample = $null) {
+    if (-not $govJson) { return }
+    $govOn = if ($script:GovFailed) { 'off' } else { 'on' }
+    $ri = Get-SystemRamInfo
+    $vu = if ($GpuSample -and $GpuSample.UsedMiB -ge 0) { $GpuSample.UsedMiB } else { -1 }
+    $vt = if ($GpuSample -and $GpuSample.TotalMiB -gt 0) { $GpuSample.TotalMiB } else { $gpuAny.TotalMiB }
+    $obj = [ordered]@{
+        temp_c = $TempC; pause_pct = $PausePct; state = $State; governor = $govOn
+        target_c = $TL.Warn; stop_c = $TL.Stop
+        ram_used_mb = $ri.UsedMiB; ram_total_mb = $ri.TotalMiB; ram_free_mb = $ri.FreeMiB
+        vram_used_mb = $vu; vram_total_mb = $vt
+        gpu_type = $gpuAny.GpuType; machine_type = $MachineType
+        updated = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    try { ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $govJson -Encoding ASCII } catch { }
+}
+function Test-Governor($Srv) {
+    if ($script:GovFailed -or -not $HasNvidia) { return }
+    $job = $script:Gov
+    if ($job -and $job.State -eq 'Running') { return }
+    $script:GovRestarts++
+    if ($script:GovRestarts -ge 3) { $script:GovFailed = $true; $script:Gov = $null; return }
+    $script:Gov = Start-ThermalGovernor -ServerPid $Srv.Process.Id -Limits $TL -StatusFile $script:GovStatus
+    if (-not $script:Gov) { $script:GovFailed = $true }
+}
 function Watch-Server($Srv) {
     $yellowSince = $null; $redSince = $null; $battSince = $null; $missed = 0
     while ($true) {
         if ($Srv.Process.HasExited) { Write-Host ''; return 'exited' }
+        if ($env:GARLIC_MASTER_OFF -in @('1','true','yes') -or (Test-Path -LiteralPath (Join-Path $LlmRoot 'MASTER_OFF')) -or
+            (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $LlmRoot) 'SUITE_OFF.flag'))) {
+            Write-Host ''; return 'killswitch'
+        }
         if (-not $AllowBattery) {
             if (Test-OnBattery) {
                 if (-not $battSince) { $battSince = Get-Date }
                 if (((Get-Date) - $battSince).TotalSeconds -ge 30) { Write-Host ''; return 'battery' }
             } else { $battSince = $null }
         }
-        $g = Get-GpuStats
-        if (-not $g -or $g.TempC -lt 0) {
-            $missed++
-            if ($missed -ge 5) { Write-Host ''; return 'blind' }   # 10 s without a temperature: never run blind
-        } else { $missed = 0 }
-        if ($g -and $g.TempC -ge 0) {
-            $now = Get-Date; $zone = 'GREEN'; $color = 'Green'
-            if ($g.TempC -ge $TL.Stop) {
-                $zone = 'RED'; $color = 'Red'; $yellowSince = $null
-                if (-not $redSince) { $redSince = $now }
-                if (($now - $redSince).TotalSeconds -ge 10) { Write-Host ''; return 'red' }
-            } elseif ($g.TempC -ge $TL.Warn) {
-                $zone = 'YELLOW'; $color = 'Yellow'; $redSince = $null
-                if (-not $yellowSince) { $yellowSince = $now }
-                # The thermal governor is already slowing the server gently here; nothing to do.
-            } else {
-                $redSince = $null; $yellowSince = $null
-            }
-            $pwTxt = if ($g.PowerW -ge 0) { "{0,3} W" -f $g.PowerW } else { '  ? W' }
-            $gs = Get-GovernorStatus $script:GovStatus
-            $govTxt = if ($gs -and $gs.PausePct -gt 0) { "slowed {0,2}%" -f $gs.PausePct } else { 'full speed' }
-            $line = '{0:HH:mm:ss}  GPU {1,3} C  {6}  util {2,3}%  VRAM {3,5}/{4} MiB  [{5}] {7}  Ctrl+C stops' -f $now, $g.TempC, $g.UtilPct, $g.UsedMiB, $g.TotalMiB, $zone, $pwTxt, $govTxt
-            Write-Host -NoNewline ("`r" + $line.PadRight(100)) -ForegroundColor $color
+        Test-Governor $Srv
+        $ri = Get-SystemRamInfo
+        if ($ri.FreeMiB -gt 0 -and $ri.FreeMiB -lt 600) {
+            Write-ThermalJson (-1) 100 'stopped' $null
+            Write-Host ''; return 'ram-low'
         }
+        $g = if ($HasNvidia) { Get-GpuStats } else { $null }
+        if ($HasNvidia -and (-not $g -or $g.TempC -lt 0)) {
+            $missed++
+            if ($missed -ge 5) { Write-Host ''; return 'blind' }
+        } else { $missed = 0 }
+        $tempNow = if ($g -and $g.TempC -ge 0) { $g.TempC } else { -1 }
+        $now = Get-Date; $zone = 'GREEN'; $color = 'Green'
+        if ($tempNow -ge $TL.Stop) {
+            $zone = 'RED'; $color = 'Red'; $yellowSince = $null
+            if (-not $redSince) { $redSince = $now }
+            if (($now - $redSince).TotalSeconds -ge 10) { Write-Host ''; return 'red' }
+        } elseif ($tempNow -ge $TL.Warn) {
+            $zone = 'YELLOW'; $color = 'Yellow'; $redSince = $null
+            if (-not $yellowSince) { $yellowSince = $now }
+        } else { $redSince = $null; $yellowSince = $null }
+        $gs = Get-GovernorStatus $script:GovStatus
+        $pp = if ($gs -and $gs.PausePct -gt 0) { $gs.PausePct } else { 0 }
+        $gst = if ($script:GovFailed) { 'unthrottled' } elseif ($pp -gt 0) { 'slowing' } elseif ($gs) { $gs.State } else { 'full-speed' }
+        Write-ThermalJson $tempNow $pp $gst $g
+        $pwTxt = if ($g -and $g.PowerW -ge 0) { "{0,3} W" -f $g.PowerW } else { '  ? W' }
+        $tStr = if ($tempNow -ge 0) { "{0,3} C" -f $tempNow } else { '  ? C' }
+        $vStr = if ($g) { "{0,5}/{1}" -f $g.UsedMiB, $g.TotalMiB } else { "iGPU/CPU" }
+        $line = '{0:HH:mm:ss} [{5}] T:{1} RAM:{8}MB free VRAM:{3} {7} Ctrl+C stops' -f $now, $tStr, 0, $vStr, 0, $zone, $pwTxt, $(if ($pp -gt 0) { "slow $pp%" } else { 'full' }), $ri.FreeMiB
+        Write-Host -NoNewline ("`r" + $line.PadRight(100)) -ForegroundColor $color
         Start-Sleep -Seconds 2
     }
 }
 
 function Wait-Cool([int]$BelowC) {
     while ($true) {
-        $g = Get-GpuStats
+        $g = if ($HasNvidia) { Get-GpuStats } else { $null }
         if ($g -and $g.TempC -ge 0 -and $g.TempC -lt $BelowC) { Write-Host ''; return }
+        if (-not $HasNvidia) { Start-Sleep -Seconds 5; return }
         $t = if ($g) { $g.TempC } else { '?' }
+        Write-ThermalJson $t 100 'stopped' $g
         Write-Host -NoNewline ("`rCooling down: GPU {0} C, waiting for < {1} C ...   " -f $t, $BelowC) -ForegroundColor Yellow
         Start-Sleep -Seconds 5
     }
 }
 
 # ------------------------------------------------------------------ main
-$srv = $null; $planApplied = $false; $exitCode = 0; $gov = $null
+$srv = $null; $planApplied = $false; $exitCode = 0; $script:Gov = $null; $script:GovFailed = $false; $script:GovRestarts = 0
 $script:GovStatus = Join-Path $LogsDir 'governor.txt'
 if ($Lan -and -not $ServeDir) {
     # Under -Lan the share folder is served (key required) so other PCs can read thermal.json and bench results.
@@ -586,12 +649,25 @@ try {
     if ($IdleSleepSeconds -gt 0) { Write-Host "  Note: the model unloads after $IdleSleepSeconds s idle; the next request reloads it (-IdleSleepSeconds 0 keeps it loaded)." }
     Write-Host ''
 
-    $gov = Start-ThermalGovernor -ServerPid $srv.Process.Id -Limits $TL -StatusFile $script:GovStatus -JsonFile $govJson
-    Write-Host ("Thermal governor: above {0} C the AI is slowed gently (paused part of each second) instead of stopped; hard stop only at {1} C." -f $TL.Warn, $TL.Stop) -ForegroundColor Cyan
+    if ($HasNvidia) {
+        $script:Gov = Start-ThermalGovernor -ServerPid $srv.Process.Id -Limits $TL -StatusFile $script:GovStatus
+        if (-not $script:Gov) { $script:GovFailed = $true }
+        Write-Host ("Thermal governor: above {0} C the AI is slowed gently; hard stop at {1} C." -f $TL.Warn, $TL.Stop) -ForegroundColor Cyan
+    } else {
+        Write-Host "RAM & Thermal watchdog active (iGPU/CPU mode, max commit $MaxCommitGB GB)." -ForegroundColor Cyan
+    }
     while ($true) {
         $why = Watch-Server $srv
+        if ($why -eq 'killswitch') {
+            Write-Bad '[KILLSWITCH ON] Master Emergency OFF engaged - stopping llama-server immediately.'
+            $exitCode = 3; break
+        }
+        if ($why -eq 'ram-low') {
+            Write-Bad 'System free RAM dropped below 600 MB: stopped llama-server cleanly to prevent freeze.'
+            $exitCode = 2; break
+        }
         if ($why -eq 'blind') {
-            Write-Bad 'The GPU temperature could not be read for 10 s: the AI was stopped for safety. Start again; if it repeats, update the NVIDIA driver.'
+            Write-Bad 'The GPU temperature could not be read for 10 s: the AI was stopped for safety.'
             $exitCode = 1; break
         }
         if ($why -eq 'battery') {
@@ -605,8 +681,8 @@ try {
         }
         # RED
         Write-Bad "GPU at $($TL.Stop) C or more for 10 s: stopping llama-server (drivers and clocks are never touched)." 
-        [void](Stop-ThermalGovernor -Job $gov -ServerPid $srv.Process.Id -StatusFile $script:GovStatus); $gov = $null
-        if ($govJson) { try { ('{{"temp_c":-1,"pause_pct":100,"state":"stopped","updated":"{0}"}}' -f (Get-Date).ToUniversalTime().ToString('o')) | Set-Content -LiteralPath $govJson -Encoding ASCII } catch { } }
+        if ($script:Gov) { [void](Stop-ThermalGovernor -Job $script:Gov -ServerPid $srv.Process.Id -StatusFile $script:GovStatus); $script:Gov = $null }
+        Write-ThermalJson (-1) 100 'stopped' $null
         Stop-LlamaServer $srv; $srv = $null
         Wait-Cool $TL.Resume
         if (-not $AutoRelaunch) { Write-Ok "Cooled below $($TL.Resume) C. Start again with -CoolMode when ready."; break }
@@ -614,7 +690,7 @@ try {
         $r = Invoke-Launch $s 'cooldown'
         if (-not $r.Ok) { Show-Failure $r; $exitCode = 1; break }
         $srv = $r.Srv
-        $gov = Start-ThermalGovernor -ServerPid $srv.Process.Id -Limits $TL -StatusFile $script:GovStatus -JsonFile $govJson
+        if ($HasNvidia -and -not $script:GovFailed) { $script:Gov = Start-ThermalGovernor -ServerPid $srv.Process.Id -Limits $TL -StatusFile $script:GovStatus }
         Write-Ok 'Relaunched in cool-down mode (-ub 64 -t 3).'
     }
 } catch {
@@ -622,7 +698,7 @@ try {
     else { Write-Bad $_.Exception.Message; $exitCode = 1 }
 } finally {
     Write-Host ''
-    if ($gov) { [void](Stop-ThermalGovernor -Job $gov -ServerPid $(if ($srv) { $srv.Process.Id } else { 0 }) -StatusFile $script:GovStatus); $gov = $null }
+    if ($script:Gov) { [void](Stop-ThermalGovernor -Job $script:Gov -ServerPid $(if ($srv) { $srv.Process.Id } else { 0 }) -StatusFile $script:GovStatus); $script:Gov = $null }
     if ($govJson) { Remove-Item -LiteralPath $govJson -Force -ErrorAction SilentlyContinue }
     if ($srv) { Stop-LlamaServer $srv; Write-Ok 'llama-server stopped' }
     foreach ($p in @(Get-OwnServerProcesses)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
@@ -631,6 +707,7 @@ try {
     }
     if ($awake) { [LlmAwake]::Off() }
     if ($exitEvt) { Unregister-Event -SourceIdentifier PowerShell.Exiting -ErrorAction SilentlyContinue }
+    if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
     $ApiKey = $null
     $stillRunning = @(Get-OwnServerProcesses).Count -gt 0
     if ($stillRunning) {

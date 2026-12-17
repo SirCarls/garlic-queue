@@ -3,12 +3,12 @@
 The instruction oracle (README section 9b) runs one instruction on a real console and gives back the exact result
 bits. With this helper (see askloop.py) the model may reply with one line, such as
 
-    ORACLE_EXEC: fmadds fa=1.5 fc=2 fb=0.25
+  ORACLE_EXEC: fmadds fa=1.5 fc=2 fb=0.25
 
-garlic-queue checks the request against the oracle's own instruction table, runs it through the oracle's client
-(the console's key stays in that program's environment and is wiped from its output) and gives the model the result.
 Only numbers go back to the model: never a key or an address.
 """
+from __future__ import annotations
+
 import difflib
 import json
 import re
@@ -17,17 +17,12 @@ import struct
 from . import consoles
 
 WORD = "ORACLE_EXEC"
-# A request on a line of its own, also as models write it: in backticks or bold, in lower case, after a sentence.
 REQUEST = re.compile(r"(?im)^[\s>*`_-]*oracle_exec\s*[*`_]*\s*:\s*[*`_]*\s*(.+?)\s*[*`_\"]*\s*$")
 VECTOR, FLOAT, INTEGER = ("vd", "va", "vb", "vc"), ("fd", "fa", "fb", "fc"), ("rd", "ra", "rb", "rc")
 STATUS_BITS = {"fpscr": 32, "vscr": 32, "xer": 64, "cr": 32}
 CONSOLE_WORDS = {"ps3": "ps3", "playstation3": "ps3", "x360": "x360", "xbox360": "x360", "360": "x360"}
-# Words for the Original Xbox, which is an x86 PC (x87 math), not one of these PowerPC consoles. "xbox" used to mean
-# the 360 here, so an Original Xbox question could get an Xbox 360 answer.
 ORIGINAL_XBOX_WORDS = {"xbox", "xbox1", "originalxbox", "ogxbox", "og", "xb", "x86", "x87"}
-# What the oracle table's class bits say an instruction writes (oracle/ops_table.py; these are its values).
 CLASS_BITS = {"VEC": 1, "FPU": 2, "GPR": 4, "CR": 8, "XER": 16, "VSCR": 32, "FPSCR": 64}
-# Anything that looks like a network address, in case an error message names the console.
 ADDRESS = re.compile(r"(?i)(?:https?://)?\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?(?:/\S*)?")
 
 PROMPT_LINE = (
@@ -44,10 +39,8 @@ class RequestError(ValueError):
     """A request the model wrote that can't be run; the message goes back to the model."""
 
 
-# --------------------------------------------------------------------------- values
 def f32_to_f64_bits(word):
-    """Exact float -> double widening on bit patterns, as the PowerPC's lfs does (denormals normalized, NaN
-    payloads kept). Python's own conversion can't be used: it may quiet a signaling NaN."""
+    """Exact float -> double widening on bit patterns, as the PowerPC's lfs does."""
     sign = (word >> 31) << 63
     exponent, fraction = (word >> 23) & 0xFF, word & 0x7FFFFF
     if exponent == 0xFF:
@@ -76,7 +69,6 @@ def _hex_digits(text):
 
 
 def float_bits(text):
-    """A floating-point register value: a number, or 0x + 16 hex digits (a double's bits) or 8 (a single's)."""
     text = text.strip().lower()
     digits = _hex_digits(text)
     if digits is not None:
@@ -89,16 +81,15 @@ def float_bits(text):
 
 
 def vector_bits(text):
-    """A vector register value: 32 hex digits, four lanes separated by commas, or one lane for all four. A lane is
-    a number (stored as a single) or 0x and up to 8 hex digits. Lane 0 is the first word in memory."""
     text = text.strip().lower()
     digits = _hex_digits(text) if text.startswith("0x") else (text if len(text) == 32 else None)
     if digits is not None and len(digits) == 32 and all(c in "0123456789abcdef" for c in digits):
         return int(digits, 16)
     lanes = text.split(",") if "," in text else [text] * 4
     if len(lanes) != 4:
-        raise RequestError(f"{text}: a vector is four values separated by commas, one value for all four lanes, "
-                           "or 32 hex digits")
+        raise RequestError(
+            f"{text}: a vector is four values separated by commas, one value for all four lanes, or 32 hex digits"
+        )
     value = 0
     for lane in lanes:
         digits = _hex_digits(lane)
@@ -116,7 +107,6 @@ def vector_bits(text):
 
 
 def int_bits(text, bits=64):
-    """An integer: decimal, 0x hex or 0b binary; a negative one is stored as two's complement."""
     try:
         value = int(text.strip().lower(), 0)
     except ValueError:
@@ -129,7 +119,6 @@ def int_bits(text, bits=64):
 
 
 def parse_request(text):
-    """'fmadds fa=1.5 fc=2' -> {"op", "operands" (as the oracle's client takes them), "imm", "on"}."""
     text = " ".join(text.replace("`", " ").split())
     text = re.sub(r"\s*([,=])\s*", r"\1", text)
     parts = text.split(" ") if text else []
@@ -141,8 +130,11 @@ def parse_request(text):
         key = key.lower()
         if not sep or not value:
             raise RequestError(f"{part!r}: write each operand as name=value, such as fa=1.5")
-        if key in request["operands"] or (key == "imm" and request["imm"] is not None) \
-                or (key in ("on", "console") and request["on"]):
+        if (
+            key in request["operands"]
+            or (key == "imm" and request["imm"] is not None)
+            or (key in ("on", "console") and request["on"])
+        ):
             raise RequestError(f"{key} is given twice")
         if key in VECTOR:
             request["operands"][key] = f"{vector_bits(value):032x}"
@@ -162,21 +154,22 @@ def parse_request(text):
         elif key in ("on", "console"):
             word = value.lower().replace(" ", "").replace("_", "").replace("-", "")
             if word in ORIGINAL_XBOX_WORDS:
-                raise RequestError(f"on={value}: the Original Xbox is x86 (x87 math), not a PowerPC console, so "
-                                   "these results aren't its results; for the Xbox 360 write on=x360")
+                raise RequestError(
+                    f"on={value}: the Original Xbox is x86 (x87 math), not a PowerPC console, so "
+                    "these results aren't its results; for the Xbox 360 write on=x360"
+                )
             request["on"] = CONSOLE_WORDS.get(word)
             if not request["on"]:
                 raise RequestError(f"on={value}: the consoles are ps3 and x360")
         else:
-            raise RequestError(f"unknown operand {key!r}; the names are vd va vb vc, fd fa fb fc, rd ra rb rc, "
-                               "fpscr vscr xer cr, imm and on")
+            raise RequestError(
+                f"unknown operand {key!r}; the names are vd va vb vc, fd fa fb fc, rd ra rb rc, "
+                "fpscr vscr xer cr, imm and on"
+            )
     return request
 
 
-# --------------------------------------------------------------------------- consoles
 def usable(settings, environ=None):
-    """The consoles the model can use: set up in the oracle with a private-network address and a key, and an
-    instruction table this version can read. Reads files only: no network."""
     if not consoles.oracle_folder(settings) or not consoles.ops_table(settings):
         return []
     found = consoles.consoles(settings, environ)
@@ -184,62 +177,76 @@ def usable(settings, environ=None):
 
 
 def pick(module, request, available):
-    """(console, table entry) for a request, or RequestError saying what to change."""
     which = request["on"]
     if which and which not in available:
-        raise RequestError(f"the {consoles.NAMES[which]} isn't set up in garlic-queue; use "
-                           + " or ".join(f"on={w}" for w in available))
+        raise RequestError(
+            f"the {consoles.NAMES[which]} isn't set up in garlic-queue; use "
+            + " or ".join(f"on={w}" for w in available)
+        )
+
     def has(console):
         return any(o.name == request["op"] for o in module.table(console))
+
     if not which:
         which = available[0]
         if which != "x360" and "x360" in available and not has(which) and has("x360"):
-            which = "x360"          # an Xbox 360-only instruction (VMX128) goes there by itself
+            which = "x360"
     ops = module.table(which)
     same = [o for o in ops if o.name == request["op"]]
     if not same and which != "x360" and has("x360"):
-        raise RequestError(f"{request['op']} is an Xbox 360-only instruction (VMX128), and the Xbox 360 isn't set "
-                           "up in garlic-queue")
+        raise RequestError(
+            f"{request['op']} is an Xbox 360-only instruction (VMX128), and the Xbox 360 isn't set up in garlic-queue"
+        )
     if not same:
         close = difflib.get_close_matches(request["op"], sorted({o.name for o in ops}), n=6, cutoff=0.6)
-        raise RequestError(f"the {consoles.NAMES[which]} program has no instruction {request['op']!r}"
-                           + (f"; close names: {', '.join(close)}" if close else ""))
+        raise RequestError(
+            f"the {consoles.NAMES[which]} program has no instruction {request['op']!r}"
+            + (f"; close names: {', '.join(close)}" if close else "")
+        )
     if request["imm"] is not None:
         entry = next((o for o in same if list(o.imm) == request["imm"]), None)
         if entry is None:
             choices = ", ".join(",".join(map(str, o.imm)) for o in same[:16]) or "none"
-            raise RequestError(f"{request['op']} has no imm={','.join(map(str, request['imm']))}; "
-                               f"it takes: {choices}")
+            raise RequestError(
+                f"{request['op']} has no imm={','.join(map(str, request['imm']))}; it takes: {choices}"
+            )
         return which, entry
-    if len(same) > 1:              # one entry for each immediate the console program was built with
+    if len(same) > 1:
         names = ",".join(same[0].imm_names) or "imm"
         choices = ", ".join(",".join(map(str, o.imm)) for o in same[:16])
-        raise RequestError(f"{request['op']} needs imm=<{names}>; it takes: {choices}"
-                           + (" ..." if len(same) > 16 else ""))
+        raise RequestError(
+            f"{request['op']} needs imm=<{names}>; it takes: {choices}" + (" ..." if len(same) > 16 else "")
+        )
     return which, same[0]
 
 
 def _signed(hex_text, bits=64):
-    value = int(hex_text, 16)
+    """Safely convert hex string (with or without '0x' prefix) to signed integer."""
+    cleaned = str(hex_text or "0").strip()
+    if cleaned.lower().startswith("0x"):
+        cleaned = cleaned[2:]
+    value = int(cleaned or "0", 16)
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
 def describe_result(reply, entry, which, request_text, bits=None):
-    """The console's /exec reply as a few lines for the model: only what the instruction writes."""
     bits = bits or CLASS_BITS
     cls = entry.cls or sum(bits.values())
-    lines = [f"ORACLE_RESULT for `{request_text}` on the user's {consoles.NAMES[which]} (exact hardware result"
-             + (f"; {entry.formula}" if entry.formula else "") + "):"]
+    lines = [
+        f"ORACLE_RESULT for `{request_text}` on the user's {consoles.NAMES[which]} (exact hardware result"
+        + (f"; {entry.formula}" if entry.formula else "")
+        + "):"
+    ]
     if cls & bits["VEC"] and reply.get("vd") is not None:
         vd = reply["vd"]
-        words = " ".join("0x" + vd[i:i + 8] for i in range(0, len(vd), 8))
+        words = " ".join("0x" + vd[i : i + 8] for i in range(0, len(vd), 8))
         lanes = ", ".join(str(x) for x in reply.get("vd_f32", []))
-        lines.append(f"vD = {words}   as single floats: {lanes}")
+        lines.append(f"vD = {words} as single floats: {lanes}")
     if cls & bits["FPU"] and reply.get("fd") is not None:
         lines.append(f"fD = {reply.get('fd')} (as a double: {reply.get('fd_value')})")
     if cls & bits["GPR"] and reply.get("rd") is not None:
-        rd = reply["rd"]
-        lines.append(f"rD = {rd} (signed: {_signed(rd[2:] or '0')})")
+        rd = str(reply["rd"])
+        lines.append(f"rD = {rd} (signed: {_signed(rd)})")
     for name in ("CR", "XER", "FPSCR", "VSCR"):
         if cls & bits[name] and reply.get(name.lower()) is not None:
             lines.append(f"{name} = {reply[name.lower()]}")
@@ -255,19 +262,19 @@ def _json_in(output):
     except ValueError:
         start, end = output.find("{"), output.rfind("}")
         try:
-            return json.loads(output[start:end + 1]) if 0 <= start < end else None
+            return json.loads(output[start : end + 1]) if 0 <= start < end else None
         except ValueError:
             return None
 
 
 def tidy_error(text):
-    """An error for the model: first lines only, and no addresses."""
     text = ADDRESS.sub("the console", " ".join((text or "").split()))
     return text[:300] or "no details"
 
 
 class ConsoleHelper:
     """The instruction oracle as a helper for askloop.ask_with_helpers."""
+
     word = WORD
     none_left = "No console runs are left. Answer the question now."
 
@@ -278,20 +285,22 @@ class ConsoleHelper:
         self.environ = environ
         self.available = usable(settings, environ)
         if not self.available:
-            self.rounds = 0                  # nothing to offer
+            self.rounds = 0
 
     def describe(self):
         where = " and ".join(consoles.NAMES[w] for w in self.available) or "console"
         if len(self.available) == 2:
-            on_hint = "; add on=x360 for the Xbox 360 (PlayStation 3 otherwise)"
+            on_hint = "; add on=x360 for Xbox 360 32-bit CR0/carry (addc/subfc/rlwinm.) or VMX128"
         else:
             on_hint = ""
         return PROMPT_LINE.format(where=where, rounds=self.rounds, on_hint=on_hint)
 
     def prompt(self):
-        return ("You can run PowerPC instructions on real console hardware. If a result would help, make your whole "
-                "reply exactly one line of this form, then stop; you will get the result back and can then answer "
-                "or run another one. If you don't need one, just answer.\n\n" + self.describe())
+        return (
+            "You can run PowerPC instructions on real console hardware. If a result would help, make your whole "
+            "reply exactly one line of this form, then stop; you will get the result back and can then answer "
+            "or run another one. If you don't need one, just answer.\n\n" + self.describe()
+        )
 
     @staticmethod
     def find(answer):
@@ -310,7 +319,6 @@ class ConsoleHelper:
         return text[:80]
 
     def run(self, text):
-        """Runs one request; every problem comes back as text for the model, never as an exception."""
         try:
             request = parse_request(text)
             module = consoles.ops_table(self.settings)
@@ -323,14 +331,21 @@ class ConsoleHelper:
         if entry.imm:
             args += ["--imm", ",".join(str(i) for i in entry.imm)]
         try:
-            code, output = self.runner(self.settings, "exec", args, on=which,
-                                       **({"environ": self.environ} if self.environ is not None else {}))
-        except Exception as e:  # noqa: BLE001 - no address, no client: tell the model, never crash a question
+            code, output = self.runner(
+                self.settings,
+                "exec",
+                args,
+                on=which,
+                **({"environ": self.environ} if self.environ is not None else {}),
+            )
+        except Exception as e:  # noqa: BLE001
             return f"ORACLE_RESULT for `{text}`: the console couldn't run it ({tidy_error(str(e))}). Answer without it."
         reply = _json_in(output) if code == 0 else None
         if not isinstance(reply, dict) or "error" in reply:
             reason = reply.get("error") if isinstance(reply, dict) else output
-            return (f"ORACLE_RESULT for `{text}`: the console couldn't run it ({tidy_error(str(reason))}). "
-                    "Answer without it.")
+            return (
+                f"ORACLE_RESULT for `{text}`: the console couldn't run it ({tidy_error(str(reason))}). "
+                "Answer without it."
+            )
         bits = {name: getattr(module, name, value) for name, value in CLASS_BITS.items()}
         return describe_result(reply, entry, which, text, bits)

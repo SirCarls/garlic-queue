@@ -351,7 +351,7 @@ for nm, xo, f in (("lvsl", 6, "vD = shift-left permute control for EA & 15 (no m
 # VMX128 loads and stores: the VX128_1 form, extended opcode in bits 21-27 and 0b11 in bits 30-31, vD in bits 6-10
 # (its high bits in 28-29 are zero for v1). Words from binutils' VMX128 table (thirdparty/disasm/ppc-dis.c in the
 # ReXGlue SDK, VX128_1(4, xop)); checked by dev/agents/console-oracles/check_encodings.sh.
-for nm, xop, f in (("lvsl128", 3, "lvsl"), ("lvsr128", 67, "lvsr"), ("lvewx128", 131, "lvewx"),
+for nm, xop, f in (("lvewx128", 131, "lvewx"),  # PATCHED_OPS_NO_LVSL128
                    ("lvx128", 195, "lvx"), ("stvewx128", 387, "stvewx"), ("stvx128", 451, "stvx"),
                    ("lvxl128", 707, "lvxl"), ("stvxl128", 963, "stvxl"), ("lvlx128", 1027, "lvlx"),
                    ("lvrx128", 1091, "lvrx"), ("stvlx128", 1283, "stvlx"), ("stvrx128", 1347, "stvrx"),
@@ -517,8 +517,9 @@ def gen_header(target: str) -> str:
         "const oracle_op_t oracle_ops[ORACLE_NUM_OPS] = {",
     ]
     for o in ops:
-        imm = list(o.imm) + [0] * (2 - len(o.imm))
-        lines.append(f'  {{"{o.name}", {len(o.imm)}, {{{imm[0]}, {imm[1]}}}, {o.cls}, 0x{o.word:08x}u, {o.mem}}},')
+        assert len(o.imm) <= 3, f"{o.key}: at most 3 immediates fit in oracle_op_t"
+        imm = list(o.imm) + [0] * (3 - len(o.imm))
+        lines.append(f'  {{"{o.name}", {len(o.imm)}, {{{imm[0]}, {imm[1]}, {imm[2]}}}, {o.cls}, 0x{o.word:08x}u, {o.mem}}},')
     lines += ["};", "", "/* Two words per op: the instruction, then blr. Compiled in; never written at run time. */",
               "#ifndef ORACLE_HOST_TEST", "__asm__(", '  ".section .text\\n"', '  ".p2align 4\\n"',
               '  ".globl oracle_snippets\\n"', '  "oracle_snippets:\\n"']

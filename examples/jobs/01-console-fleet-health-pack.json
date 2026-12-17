@@ -1,0 +1,21 @@
+{
+  "track": "consoles",
+  "priority": 10,
+  "jobs": [
+    {
+      "kind": "qa",
+      "name": "PS4 Garlic-LLM & GoldHEN quick check",
+      "prompt": "List a concise 5-step checklist to verify a headless PS4 running Garlic-LLM (port 8080 /v1/models and /health) and GoldHEN FTP (port 2121) on a private LAN, including what HTTP status codes indicate healthy operation."
+    },
+    {
+      "kind": "qa",
+      "name": "PS3 webMAN MOD & Console Oracle check",
+      "prompt": "Explain how to verify a headless PS3 running webMAN MOD (/cpursx.ps3 on port 80) and Console Oracle (port 8080 with X-API-Key) without triggering HTTP 401/429 auth lockout."
+    },
+    {
+      "kind": "qa",
+      "name": "Xbox 360 Aurora Nova & Console Oracle check",
+      "prompt": "Summarize the ports and read-only checks for a headless Xbox 360 running Aurora FTP (port 21), Nova HTTP (port 9999), and Console Oracle (port 8080/8081), plus USB-serial PL2303 fallback wiring safety."
+    }
+  ]
+}

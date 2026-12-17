@@ -56,7 +56,34 @@ class BadUpdateStick(unittest.TestCase):
             info.size = 3
             tf.addfile(info, io.BytesIO(b"OLD"))
         self.core.BADUPDATE_DIR = self.dl
-        self.core.usb_filesystem = lambda p: "vfat"
+        self._orig_volume_info = self.core.usb_safety.usb_volume_info
+        self._orig_mount_text = self.core.usb_safety.mount_text_problem
+        self._orig_flags = (
+            self.core.USB_WRITES_CLEARED,
+            self.core.usb_safety.USB_WRITES_CLEARED,
+            self.core.usb_safety._TEST_PROBE_OK,
+        )
+        self.core.USB_WRITES_CLEARED = True
+        self.core.usb_safety.USB_WRITES_CLEARED = True
+        self.core.usb_safety._TEST_PROBE_OK = True
+        self.core.usb_safety.mount_text_problem = lambda _p: None
+        self._stick_fs = "vfat"
+        self._vol = self.core.usb_safety.VolumeInfo(
+            fstype=self._stick_fs,
+            mountpoint=str(self.stick.resolve()),
+            device="/dev/sdb1",
+            removable=True,
+            usb_bus=True,
+            parttype="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            label="XBOX360",
+            identity="SanDisk USB 16G (/dev/sdb)",
+        )
+        def _probe(_p):
+            self._vol.fstype = self._stick_fs
+            return self._vol
+        self.core.usb_safety.usb_volume_info = _probe
+        self.core.usb_filesystem = lambda p: self._stick_fs
+        self._confirmed = self.core.usb_safety.device_identity(self._vol)
         self.b = self.core.BuilderBackend()
         self.b.run_bg = lambda fn: fn()
         self.b.save_cfg = lambda d: self.b.cfg.update(d)
@@ -65,13 +92,20 @@ class BadUpdateStick(unittest.TestCase):
         self.b.log = self.logs.append
 
     def tearDown(self):
+        self.core.usb_safety.usb_volume_info = self._orig_volume_info
+        self.core.usb_safety.mount_text_problem = self._orig_mount_text
+        (
+            self.core.USB_WRITES_CLEARED,
+            self.core.usb_safety.USB_WRITES_CLEARED,
+            self.core.usb_safety._TEST_PROBE_OK,
+        ) = self._orig_flags
         self.tmp.cleanup()
 
     def read(self, rel):
         return (self.stick / rel).read_text()
 
     def test_stick_has_everything_in_place(self):
-        self.b.action_x360_badupdate_usb({})
+        self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
         self.assertEqual(self.read("BadUpdatePayload/default.xex"), "XEU")       # XeUnshackle over Bad Update
         self.assertEqual(self.read("BadUpdatePayload/stage.bin"), "S")
         self.assertEqual(self.read("Content/0000000000000000/5841122D/00080000/demo"), "DEMO")
@@ -82,29 +116,29 @@ class BadUpdateStick(unittest.TestCase):
 
     def test_360_e_keeps_new_xell(self):
         self.b.cfg["x360_is_e"] = "1"
-        self.b.action_x360_badupdate_usb({})
+        self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
         self.assertEqual(self.read("Apps/XeLL Launch/xell.bin"), "NEW")
 
     def test_refuses_a_stick_that_is_not_fat32(self):
-        self.core.usb_filesystem = lambda p: "ntfs3"
+        self._stick_fs = "ntfs3"
         with self.assertRaises(ValueError):
-            self.b.action_x360_badupdate_usb({})
+            self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
         self.assertEqual(list(self.stick.iterdir()), [])
 
     def test_refuses_a_stick_with_a_flash_file(self):
         (self.stick / "updflash.bin").write_text("x")
         with self.assertRaises(ValueError):
-            self.b.action_x360_badupdate_usb({})
+            self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
 
     def test_missing_piece_is_named(self):
         (self.dl / "xell-launch.zip").unlink()
         with self.assertRaises(ValueError):
-            self.b.action_x360_badupdate_usb({})
+            self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
         self.assertTrue(any(line.startswith("[MISSING] XeLL Launch") for line in self.logs))
 
     def test_paths_cannot_leave_the_stick(self):
         make_zip(self.dl / "zz-evil.zip", {"../../outside": "x", "/abs": "y"})
-        self.b.action_x360_badupdate_usb({})
+        self.b.action_x360_badupdate_usb({"usb_confirmed": self._confirmed})
         self.assertFalse((Path(self.tmp.name).parent / "outside").exists())
 
 

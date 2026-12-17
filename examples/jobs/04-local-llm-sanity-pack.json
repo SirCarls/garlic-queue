@@ -1,0 +1,16 @@
+{
+  "track": "fleet",
+  "priority": 0,
+  "jobs": [
+    {
+      "kind": "qa",
+      "name": "Local LLM sanity check (math & JSON)",
+      "prompt": "Compute (17 * 23) + (128 / 4) and return ONLY a single valid JSON object with keys 'result' (integer) and 'ok' (boolean)."
+    },
+    {
+      "kind": "qa",
+      "name": "Local LLM C++ endian swap review",
+      "prompt": "In 5 lines or fewer, write a portable C++20 big-endian uint32_t load helper from a const uint8_t* buffer without undefined behavior from unaligned pointer casts."
+    }
+  ]
+}

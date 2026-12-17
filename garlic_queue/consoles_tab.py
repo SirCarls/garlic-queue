@@ -1,816 +1,1156 @@
-"""The Consoles tab: set up, build, install and test the PS3 / Xbox 360 instruction oracle in garlic-queue's own
-window (README section 9b).
+"""Unified Dark-Mode 2-Pane Consoles & Custom Homebrew Studio tab for garlic-queue.
 
-Four numbered pages, left to right: 1 Settings, 2 Build, 3 Install, 4 Test. The oracle's own build engine does the
-work (see consoles.builder); this tab only collects the settings, starts its steps and shows what it says.
-
-Safety:
-- Keys are made for you, kept hidden and never shown, copied or logged; the webMAN password too. Every line of
-  output has them wiped out before it is shown.
-- Anything that changes a console (sending the PS3 package, new keys) asks first, and so does deleting build files.
-- One step at a time: buttons that start a step are off while one runs.
-- The status check stops knocking on a console that refused the key, so it doesn't lock this PC out.
+Fixes direct PS4 .pkg delivery & compilation:
+- Supports uploading an existing compiled `.pkg` directly over 1-stream GoldHEN FTP (:2121 -> /data/pkg/).
+- Invokes `build_chat.py --custom` when a `garlic-llm` repo path is configured (instead of stopping at
+  metadata-only staging), locating the compiled `.pkg` under `build/chat/` before Step 4/4 delivery.
+- Defaults direct-to-PS4 delivery to GoldHEN FTP `:2121` (with 64-bit LIST verification + atomic `.part`),
+  keeping GLK1 `:8083` opt-in for PC-to-PC staging hops.
+- Fixes Clear button line-counter reset and clean `status_loop` teardown on widget `<Destroy>`.
 """
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 import time
-import webbrowser
-from pathlib import Path
+from typing import Any, Callable, Sequence
 
-from . import config, console_use, consoles, logs
+from . import (
+    build_work,
+    cod3_oracle_tests,
+    config,
+    console_deploy,
+    console_pages,
+    console_use,
+    consoles,
+    gpu_mem_oracle_tests,
+    gui_dialogs,
+    logs,
+    og_xbox_oracle,
+    port_ps4_model,
+    ps4_pkg_builder,
+)
+from .console_pages import (
+    CONSOLE_PAGE_MAP,
+    CONSOLE_PAGE_SPECS,
+    CONSOLE_TARGETS,
+    OG_XBOX_LAYOUT,
+    PC_LAYOUT,
+    PS2_LAYOUT,
+    PS3_LAYOUT,
+    PS4_LAYOUT,
+    X360_LAYOUT,
+    ConsolePageSpec,
+    get_page_spec,
+    normalize_console_id,
+)
 
-# How the PS3 package travels and where its files end up (README section 9b has the long version).
-PS3_LAYOUT = """\
-On this PC, in the oracle's folder:   ps3-math-node.gnpdrm.pkg  (or ps3-math-node.pkg)
-Send to PS3 does two things through webMAN MOD:
-  1. FTP upload (port 21)    ->  /dev_hdd0/packages/ps3-math-node.pkg
-  2. asks webMAN to install  ->  http://<PS3>/install_ps3/dev_hdd0/packages/ps3-math-node.pkg
-Installed on the PS3:
-  /dev_hdd0/game/MATHV0001/          the app's folder (MATHV0001 = the App ID on page 1)
-    PARAM.SFO                        name and ID the XMB shows ("PS3 Math Oracle")
-    ICON0.PNG                        the icon
-    USRDIR/EBOOT.BIN                 the program itself (the key is built into it)
-    USRDIR/config.txt                its port, written by the app when you change it
-USB stick instead: the .pkg goes in the stick's top folder (FAT32); install it with
-  Game > Package Manager > Install Package Files > Standard."""
-
-# The same for the Xbox 360: nothing is installed on the 360; XeLL starts the program from the USB stick each time.
-X360_LAYOUT = """\
-On this PC, in the oracle's folder:   x360/xenon_oracle.elf32
-Copy to USB stick puts it on the stick (FAT32), in its top folder:
-  <USB stick>/xenon.elf              the program (XeLL looks for exactly this name)
-Other files and folders on the stick are fine, the PS3's .pkg too (one stick can serve both consoles).
-Only these files at the top get in the way: XeLL starts kboot.conf, updxell.bin, updflash.bin (which
-  re-flashes the console!), xenon.z or vmlinux instead of xenon.elf, so the copy refuses if one is there.
-On the 360: stick in any USB port, network cable in, then start XeLL:
-  Peer Pressure  power on with the eject button
-  Bad Update     start Bad Update, then open Apps > XeLL Launch on the stick
-  RGH / JTAG     power on with the eject button (or as your XeLL setup says)
-First time, on a 360 that isn't modded: follow "Xbox 360: first time only" in console-oracle/README.md.
-XeLL finds xenon.elf and starts it. The TV shows the oracle's address and the board.
-The oracle writes nothing to the 360; start XeLL again to run it again."""
-
-# Files XeLL Reloaded starts before xenon.elf (its README lists the search order). updflash.bin rewrites the
-# console's flash memory, so the copy never runs with one on the stick.
 XELL_FIRST = ("updflash.bin", "updxell.bin", "kboot.conf", "xenon.z", "vmlinux")
 
+STATUS_TEXT = {
+    "online": "online and ready",
+    "unset": "no address yet",
+    "offline": "not answering (oracle app not running, or wrong address)",
+    "busy": "online, busy with another program right now (takes turns)",
+    "app-closed": "console is on, but oracle app isn't open: start it from the XMB",
+    "wrong-key": "refused the key: build and install again",
+    "locked": "locked this PC out after wrong keys: wait",
+    "rebuild": "runs an older program: build and install again",
+    "no-key": "answers, but no key is known here: build/install from this PC",
+    "unused": "not used (unticked)",
+}
 
-def xell_problem(stick):
+MAX_TERMINAL_LINES = 1500
+TRIM_TERMINAL_LINES = 250
+
+
+def xell_problem(stick: str | Path) -> str | None:
     """Why XeLL wouldn't start the oracle from this stick (a file it prefers is there), or None."""
     try:
-        # Files only: XeLL loads files by these names; a folder (PS3/, a soft mod's folders) is never started.
         names = {p.name.lower(): p.name for p in Path(stick).iterdir() if p.is_file()}
     except OSError as e:
         return f"The USB stick folder can't be read ({e})."
     found = [names[n] for n in XELL_FIRST if n in names]
     if not found:
         return None
-    danger = " updflash.bin would re-flash the console's memory!" if "updflash.bin" in [f.lower() for f in found] \
+    danger = (
+        " updflash.bin would re-flash the console's memory!"
+        if "updflash.bin" in [f.lower() for f in found]
         else ""
-    return (f"The stick has {', '.join(found)} at its top: XeLL starts that instead of the oracle.{danger} Move it "
-            "off the stick (or use another stick), then try again.")
+    )
+    return (
+        f"The stick has {', '.join(found)} at its top: XeLL starts that instead of the oracle.{danger} "
+        "Move it off the stick (or use another stick), then try again."
+    )
 
 
-STATUS_TEXT = {
-    "online": "online and ready", "unset": "no address yet (page 1)",
-    "offline": "not answering (oracle app not running, or wrong address)",
-    "busy": "online, busy with another program right now (a math feed or sweep): it takes turns",
-    "app-closed": "the console is on, but the oracle app isn't open: start it from the console's menu",
-    "wrong-key": "refused the key: build and install again", "locked": "locked this PC out after wrong keys: wait",
-    "rebuild": "runs an older program: build and install again",
-    "no-key": "answers, but no key is known here: build and install from this PC, or set its key variable",
-    "unused": "not used (ticked off above)",
-}
+class ConsoleStudioState:
+    """Headless testable state & workflow coordinator backing the 2-pane Consoles Studio."""
+
+    def __init__(self, app_root: Path | None = None) -> None:
+        self.app_root = Path(app_root).resolve() if app_root else Path(__file__).resolve().parent.parent
+        self.active_console: str = "ps4"
+        self.terminal_lines: list[str] = []
+
+    def list_pages(self) -> tuple[ConsolePageSpec, ...]:
+        """Return all dedicated per-console page specs in sidebar order."""
+        return CONSOLE_PAGE_SPECS
+
+    def get_page_spec(self, cid: str | None = None) -> ConsolePageSpec:
+        """Return metadata for `cid` (or the currently active console page)."""
+        return get_page_spec(self.active_console if cid is None else cid)
+
+    def select_console(self, cid: str) -> ConsolePageSpec:
+        """Switch the active console page, validating and normalizing `cid`."""
+        spec = get_page_spec(cid)
+        self.active_console = spec.cid
+        return spec
+
+    def run_og_xbox_math_check(
+        self,
+        op: str,
+        a: float,
+        b: float = 0.0,
+        *,
+        cw_hex: str = "0x027F",
+        log_fn: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run an Original Xbox (x86-32 / x87) math oracle check and log the result."""
+        say = log_fn or self.append_terminal_line
+        res = og_xbox_oracle.eval_og_xbox_math(op, a, b, cw_hex=cw_hex)
+        say(f"[OK] Original Xbox x87 ({res['op']}, cw={cw_hex}) -> {res['result_hex']} ({res['result_f64']})")
+        return res
+
+    def append_terminal_line(self, line: str) -> list[str]:
+        self.terminal_lines.append(str(line))
+        if len(self.terminal_lines) > MAX_TERMINAL_LINES:
+            del self.terminal_lines[:TRIM_TERMINAL_LINES]
+        return self.terminal_lines
+
+    def _find_fork_patcher(self, repo_path: Path | None = None) -> Path | None:
+        candidates: list[Path] = [
+            self.app_root / "tools" / "apply_garlic_custom_fork_v5_2.py",
+            self.app_root / "tools" / "apply_garlic_custom_fork.py",
+        ]
+        if repo_path is not None:
+            candidates.extend([
+                repo_path / "tools" / "apply_garlic_custom_fork_v5_2.py",
+                repo_path.parent / "tools" / "apply_garlic_custom_fork_v5_2.py",
+                repo_path.parent / "apply_garlic_custom_fork_v5_2.py",
+                repo_path.parent / "apply_garlic_custom_fork.py",
+            ])
+        for cand in candidates:
+            if cand.is_file() and not cand.is_symlink():
+                return cand
+        return None
+
+    def run_ps4_auto_build_and_ftp(
+        self,
+        *,
+        stage_root: str | Path,
+        title_id: str = "GRLCCST01",
+        app_title: str = "Garlic LLM Custom Multi-Model",
+        ps4_host: str = "",
+        ftp_port: int = 2121,
+        remote_ftp_path: str = "/data/pkg/Garlic-LLM-Custom.pkg",
+        llm_port: int = 8080,
+        helper_port: int = 8082,
+        builder_bin: str | None = None,
+        garlic_llm_repo: str | Path | None = None,
+        existing_pkg_path: str | Path | None = None,
+        build_mode: str = "dual",
+        embed_models: Sequence[str | Path] = (),
+        ps4_free_gib: float | None = None,
+        work_dir: str | Path | None = None,
+        out_dir: str | Path | None = None,
+        deliver_ftp: bool = True,
+        dry_run_ftp: bool = False,
+        use_glk1_encrypted: bool = False,
+        secure_port: int = 8083,
+        explicit_key: str | bytes | None = None,
+        network_oracles: dict[str, str] | None = None,
+        log_fn: Callable[[str], None] | None = None,
+        runner: Any = None,
+        ftp_cls: Any = None,
+    ) -> dict[str, Any]:
+        """PS4 Custom Garlic-LLM (GRLCCST01) build + direct GoldHEN FTP :2121 (or PC-relay GLK1) delivery."""
+        say = log_fn or self.append_terminal_line
+        tid = ps4_pkg_builder.validate_title_id(title_id)
+        host_clean = (ps4_host or "").strip()
+
+        clean_embed_inputs = [str(m).strip() for m in embed_models if str(m).strip()]
+        mode_norm = (build_mode or "dual").strip().lower()
+        if ps4_free_gib is not None and not existing_pkg_path:
+            budget = port_ps4_model.plan_ps4_storage_budget(
+                clean_embed_inputs,
+                (),
+                free_gib=float(ps4_free_gib),
+                thin_shell=(mode_norm in ("thin-shell", "thin_shell")),
+                include_stock_dual=(mode_norm == "dual"),
+            )
+            say(
+                f"[BUDGET] ({budget.get('mode')}): PKG ~{budget.get('pkg_gib')} GiB | "
+                f"2x FTP Peak ~{budget.get('ftp_install_peak_gib')} GiB | Free after install ~{budget.get('remaining_free_gib')} GiB"
+            )
+            if not budget.get("ok"):
+                say(f"[FAIL] {budget.get('warning', 'PS4 HDD 2x peak budget exceeded.')}")
+                return {
+                    "ok": False,
+                    "status": "budget_exceeded",
+                    "budget": budget,
+                }
+
+        say(f"[STEP 1/4] Checking current PS4 ({host_clean or 'unset'}:{llm_port}/:{helper_port}) & network oracles...")
+        oracle_rep = ps4_pkg_builder.assess_ps4_and_network_oracles(
+            ps4_host=host_clean,
+            llm_port=llm_port,
+            helper_port=helper_port,
+            network_oracles=network_oracles or {},
+            timeout_seconds=1.2,
+        )
+        safe_deploy = bool(
+            oracle_rep.get("safe_to_upload_or_install", oracle_rep.get("ps4", {}).get("safe_for_ftp_deploy", True))
+        )
+        if not safe_deploy:
+            say(f"[WARN] PS4 contention detected: {'; '.join(oracle_rep.get('warnings', []))}")
+            return {
+                "ok": False,
+                "status": "deferred_ps4_busy",
+                "hardware_status": "Not assessed",
+                "oracle_report": oracle_rep,
+            }
+
+        run_fn = runner or subprocess.run
+        eff_work = (
+            build_work.resolve_work_dir("ps4", override=work_dir, create=True)
+            if (work_dir or os.environ.get("GARLIC_WORK_DIR") or os.environ.get("GARLIC_WORK_DIR_PS4"))
+            else Path(stage_root).expanduser().resolve()
+        )
+        sub_env = build_work.build_subprocess_env(eff_work)
+        fork_patch_res: dict[str, Any] | None = None
+        fork_build_res: dict[str, Any] | None = None
+        staged: dict[str, Any] | None = None
+        pkg_candidate: Path | None = None
+
+        # Track A: User directly selected an already-compiled .pkg file to deliver
+        if existing_pkg_path and str(existing_pkg_path).strip():
+            chosen = Path(existing_pkg_path).expanduser().resolve()
+            if not chosen.is_file():
+                say(f"[FAIL] Selected .pkg file not found: {chosen}")
+                return {"ok": False, "status": "missing_existing_pkg", "oracle_report": oracle_rep}
+            say(f"[STEP 2/4] Using prebuilt .pkg directly -> {chosen.name} ({chosen.stat().st_size / (1024**3):.2f} GiB)")
+            pkg_candidate = chosen
+
+        # Track B: Build GRLCCST01 from a local garlic-llm checkout via build_chat.py --custom
+        elif garlic_llm_repo and Path(garlic_llm_repo).expanduser().is_dir():
+            repo_path = Path(garlic_llm_repo).expanduser().resolve()
+            patcher = self._find_fork_patcher(repo_path)
+            if patcher is not None:
+                say(f"[STEP 2/4] Applying idempotent GRLCCST01 fork patcher ({patcher.name}) to {repo_path}...")
+                proc = run_fn(
+                    [sys.executable, str(patcher), "--execute", str(repo_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=sub_env,
+                )
+                fork_patch_res = {
+                    "returncode": getattr(proc, "returncode", 1),
+                    "stdout": str(getattr(proc, "stdout", ""))[-400:],
+                    "stderr": str(getattr(proc, "stderr", ""))[-400:],
+                }
+                if fork_patch_res["returncode"] != 0:
+                    say(f"[FAIL] Fork patcher exited with code {fork_patch_res['returncode']}: {fork_patch_res['stderr']}")
+                    return {"ok": False, "status": "fork_patch_failed", "fork_patch": fork_patch_res}
+            else:
+                say("[NOTE] apply_garlic_custom_fork*.py not found under tools/; assuming repo is already patched for GRLCCST01.")
+
+            build_script = repo_path / "build_chat.py"
+            if build_script.is_file():
+                build_cmd = [sys.executable, str(build_script), "--custom"]
+                if mode_norm == "27b":
+                    build_cmd.append("--27b")
+                elif mode_norm in ("thin-shell", "thin_shell"):
+                    build_cmd.append("--thin-shell")
+                elif mode_norm == "dual":
+                    build_cmd.append("--full")
+                resolved_embeds: list[str] = []
+                for m in clean_embed_inputs:
+                    cand_direct = Path(m).expanduser()
+                    cand_repo_model = repo_path / "models" / port_ps4_model.sanitize_slug(m)
+                    if cand_direct.exists():
+                        resolved_embeds.append(str(cand_direct.resolve()))
+                    elif cand_repo_model.is_dir():
+                        resolved_embeds.append(str(cand_repo_model.resolve()))
+                    elif runner is None and (m in port_ps4_model.CURATED_PS4_PRESETS or ("/" in m and not m.startswith("/"))):
+                        say(f"[MODEL] Auto-downloading & converting selected model {m!r} locally...")
+                        built = port_ps4_model.build_ps4_model_folder(
+                            repo_path,
+                            m,
+                            work_dir=work_dir,
+                            log_fn=say,
+                        )
+                        if not built.get("ok"):
+                            err_m = built.get("error", f"Model build failed for {m}")
+                            say(f"[FAIL] {err_m}")
+                            return {"ok": False, "status": "model_build_failed", "model": m, "error": err_m, "detail": built}
+                        resolved_embeds.append(str(Path(built["model_dir"]).resolve()))
+                    else:
+                        resolved_embeds.append(m)
+                if resolved_embeds:
+                    build_cmd.append("--embed-models=" + ",".join(resolved_embeds))
+
+                say(f"[STEP 3/4] Compiling custom {tid} .pkg via {' '.join(build_cmd)} ...")
+                bproc = run_fn(
+                    build_cmd,
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=ps4_pkg_builder.DEFAULT_BUILDER_TIMEOUT_SECONDS,
+                    env=sub_env,
+                )
+                fork_build_res = {
+                    "returncode": getattr(bproc, "returncode", 1),
+                    "stdout": str(getattr(bproc, "stdout", ""))[-600:],
+                    "stderr": str(getattr(bproc, "stderr", ""))[-600:],
+                }
+                if fork_build_res["returncode"] != 0:
+                    say(f"[FAIL] build_chat.py exited with code {fork_build_res['returncode']}: {fork_build_res['stderr'] or fork_build_res['stdout']}")
+                    return {
+                        "ok": False,
+                        "status": "fork_build_failed",
+                        "fork_patch": fork_patch_res,
+                        "fork_build": fork_build_res,
+                    }
+                pkg_candidate = ps4_pkg_builder.find_compiled_pkg(
+                    search_dirs=[repo_path / "build" / "chat", repo_path / "build", repo_path],
+                    verify_cnt_magic=(runner is None),
+                )
+                if pkg_candidate is not None:
+                    say(f"[OK] Compiled .pkg located -> {pkg_candidate}")
+            else:
+                say(f"[WARN] {build_script} not found; falling back to metadata staging.")
+
+        # Track C: Standalone helper/oracle staging + optional OrbisPkgTool / orbis-pub-cmd
+        if pkg_candidate is None:
+            say(f"[STEP 2/4] Staging isolated {tid} binary PARAM.SFO + .gp4 + manifest...")
+            run_builder = bool(builder_bin and str(builder_bin).strip())
+            staged = ps4_pkg_builder.stage_custom_pkg(
+                stage_root,
+                title_id=tid,
+                app_title=app_title,
+                llm_port=llm_port,
+                helper_port=helper_port,
+                include_helper=True,
+                run_builder=run_builder,
+                builder_bin=builder_bin or None,
+                out_dir=out_dir,
+                verify_output_pkg=False if runner is not None else True,
+                work_dir=work_dir,
+                runner=run_fn,
+            )
+            say(
+                f"[OK] Step 3/4 staged {tid} (binary \\x00PSF PARAM.SFO={staged['binary_sfo_present']}) "
+                f"-> {staged['gp4_path']}"
+            )
+            out_path = Path(staged["plan"]["out_pkg_path"])
+            if out_path.is_file():
+                pkg_candidate = out_path
+
+        delivery_res: dict[str, Any] | None = None
+        if deliver_ftp:
+            if pkg_candidate is None or not pkg_candidate.is_file():
+                say(
+                    f"[NOTE] Step 4/4 delivery skipped: no compiled .pkg found yet. "
+                    "Either (1) pick an existing compiled .pkg in 'Prebuilt .pkg File', "
+                    "(2) set 'garlic-llm Repo' to your cloned garlic-llm directory so build_chat.py --custom compiles it, "
+                    "or (3) point 'PKG Builder Bin' to OrbisPkgTool / orbis-pub-cmd for standalone helper packages."
+                )
+                return {
+                    "ok": True,
+                    "status": "staged_awaiting_pkg_binary",
+                    "staged": staged,
+                    "oracle_report": oracle_rep,
+                    "fork_patch": fork_patch_res,
+                    "fork_build": fork_build_res,
+                }
+
+            if not host_clean:
+                say("[FAIL] Set PS4 LAN IP before delivering a .pkg.")
+                return {"ok": False, "status": "missing_ps4_host", "oracle_report": oracle_rep}
+
+            remote_target = remote_ftp_path.strip() if remote_ftp_path else f"/data/pkg/{pkg_candidate.name}"
+            if use_glk1_encrypted:
+                say(f"[STEP 4/4] Streaming {pkg_candidate.name} over GLK1 Mutual-Auth AEAD ({host_clean}:{secure_port} — PC relay)...")
+                delivery_res = ps4_pkg_builder.deliver_pkg_authenticated_lan(
+                    pkg_candidate,
+                    host_clean,
+                    port=int(secure_port),
+                    remote_filename=Path(remote_target).name,
+                    explicit_key=explicit_key,
+                    dry_run=dry_run_ftp,
+                )
+            else:
+                say(f"[STEP 4/4] Pushing {pkg_candidate.name} via 1-stream GoldHEN FTP ({host_clean}:{ftp_port} -> {remote_target})...")
+                ftp_kwargs: dict[str, Any] = {
+                    "host": host_clean,
+                    "port": int(ftp_port),
+                    "remote_path": remote_target,
+                    "dry_run": dry_run_ftp,
+                }
+                if ftp_cls is not None:
+                    ftp_kwargs["ftp_factory"] = ftp_cls
+                delivery_res = ps4_pkg_builder.deliver_pkg_via_ftp(pkg_candidate, **ftp_kwargs)
+
+            if delivery_res.get("ok"):
+                say(f"[OK] Delivery complete -> {delivery_res.get('endpoint') or delivery_res.get('target')}.")
+            else:
+                say(f"[FAIL] Delivery blocked/failed: {delivery_res.get('error')}")
+
+        return {
+            "ok": True if (delivery_res is None or delivery_res.get("ok")) else False,
+            "status": "complete",
+            "pkg_path": str(pkg_candidate) if pkg_candidate else "",
+            "staged": staged,
+            "oracle_report": oracle_rep,
+            "fork_patch": fork_patch_res,
+            "fork_build": fork_build_res,
+            "ftp": delivery_res,
+            "delivery": delivery_res,
+        }
 
 
-def build(parent, base_settings, settings_file, colors, on_status=None, on_servers_moved=None):
-    """The tab. `on_status(which, status)` (optional) hears each console check, for the window's own lights;
-    `on_servers_moved(names)` (optional, on the window's thread) hears that Find my consoles saved a model server's
-    new address."""
+def build(
+    parent,
+    base_settings,
+    settings_file,
+    colors,
+    on_status=None,
+    on_servers_moved=None,
+    *,
+    initial_console: str = "ps4",
+    ps4_panels: list[Any] | None = None,
+):
+    """Build the unified Dark-Mode 2-Pane Consoles & Custom Homebrew Studio tab with dedicated per-console pages."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    from .gui import scroll_area, scrolled, status_light
+    from types import SimpleNamespace
+    from .gui import LIGHT_COLORS, build_panel_tab, open_file, scroll_area, scrolled, status_light
 
-    # The whole tab scrolls when the window is too short for it; the numbered pages scroll inside it too.
-    outer, frame = scroll_area(parent, colors, padding=14)
-    ttk.Label(frame, text="Real PS3 and Xbox 360 consoles as instruction checkers (optional)",
-              style="Heading.TLabel").pack(anchor="w")
-    ttk.Label(frame, wraplength=760, justify="left", style="Muted.TLabel",
-              text="Your consoles run single PowerPC instructions and send back the exact result bits, to check a "
-                   "decompilation, recompilation or emulator. Work through the numbered pages left to right. "
-                   "Keys are made for you and never shown.").pack(anchor="w", pady=(2, 8))
+    outer = ttk.Frame(parent, padding=10)
+    outer.columnconfigure(1, weight=1)
+    outer.rowconfigure(0, weight=1)
 
-    # -------------------------------------------------------------- the oracle's folder and which consoles
-    top = ttk.Frame(frame)
-    top.pack(fill="x")
-    top.columnconfigure(1, weight=1)
-    ttk.Label(top, text="Oracle folder").grid(row=0, column=0, sticky="w", padx=(0, 8))
-    folder_var = tk.StringVar(master=frame, value=base_settings().oracle_dir)
-    ttk.Entry(top, textvariable=folder_var).grid(row=0, column=1, sticky="ew")
-    ttk.Label(top, text="blank = the copy that comes with garlic-queue", style="Muted.TLabel", wraplength=300).grid(
-        row=1, column=1, sticky="w")
-    use_ps3 = tk.BooleanVar(master=frame, value=True)
-    use_360 = tk.BooleanVar(master=frame, value=True)
-    status_var = tk.StringVar(master=frame, value="")
-    tools_var = tk.StringVar(master=frame, value="")
-    # A light for each console (green online, amber answering but something's wrong, red not answering, grey not
-    # set up or not ticked), with what to do about it next to it.
-    lights_box = ttk.Frame(frame)
-    lights_box.pack(fill="x", pady=(8, 0))
-    lights = {}
-    for which, name in (("ps3", "PlayStation 3"), ("x360", "Xbox 360")):
-        lights[which] = status_light(lights_box, colors, name)
-        lights[which].pack(anchor="w")
-    status_label = ttk.Label(frame, textvariable=status_var, justify="left", wraplength=700)
-    tools_label = ttk.Label(frame, textvariable=tools_var, style="Muted.TLabel", justify="left", wraplength=700)
-    tools_label.pack(anchor="w", pady=(2, 6))
-
-    def say_status(text):
-        """The line under the lights: shown only when there is something to say."""
-        if status_var.get() != text:
-            status_var.set(text)
-        if text and not status_label.winfo_manager():
-            status_label.pack(anchor="w", fill="x", before=tools_label)
-        elif not text and status_label.winfo_manager():
-            status_label.pack_forget()
-
-    panes = ttk.PanedWindow(frame, orient="vertical")
-    panes.pack(fill="both", expand=True)
-    steps = ttk.Notebook(panes)
-    panes.add(steps, weight=3)
-    log_holder = ttk.Frame(panes)
-    ttk.Label(log_holder, text="Details", style="Heading.TLabel").pack(anchor="w", pady=(6, 2))
-    log_box, log = scrolled(log_holder, lambda p: tk.Text(
-        p, height=5, wrap="word", relief="flat", background=colors["panel"], foreground=colors["fg"],
-        insertbackground=colors["fg"], font=("TkFixedFont", 9), padx=8, pady=6))
-    log_box.pack(fill="both", expand=True)
-    panes.add(log_holder, weight=2)
-    for tag, color in (("pass", colors["accent"]), ("fail", "#e5534b"), ("warn", "#d29922")):
-        log.tag_configure(tag, foreground=color)
-
-    state = {"backend": None, "log_index": 0, "paused": {}, "secrets": [], "watch": {}, "busy": False,
-             "snapshot": None}
-    wake = threading.Event()         # set to check the consoles now instead of at the next 8 s tick
-    lines = queue.Queue()            # lines for the Details box from any thread
-    statuses = queue.Queue()         # (console, status) from the status thread
-    step_buttons = []                # off while a step runs
-
+    studio = ConsoleStudioState()
+    state: dict[str, Any] = {
+        "backend": None,
+        "log_index": 0,
+        "paused": {},
+        "secrets": [],
+        "watch": {"ps3": True, "x360": True},
+        "busy": False,
+        "snapshot": None,
+        "active_tab_visible": True,
+        "log_lines": 0,
+    }
+    wake = threading.Event()
+    stop_event = threading.Event()
+    lines: queue.Queue[str] = queue.Queue(maxsize=400)
+    statuses: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=32)
+    step_buttons: list[Any] = []
+    page_lights: dict[str, Any] = {}
+    last_statuses: dict[str, dict[str, Any]] = {}
+    last_reports: dict[str, str] = {"ps3": "", "x360": ""}
     console_log = logs.console_logger()
 
-    def show(line):
-        for secret in state["secrets"]:
-            line = line.replace(secret, "***")
-        console_log.info(line)                    # kept in console-oracle.log (masked again there)
-        upper = line.upper()
-        tag = ("fail" if any(w in upper for w in ("[FAIL", "[ERROR", "MISMATCH", "FAILED", "CAN'T START")) else
-               "warn" if any(w in upper for w in ("[DIFF", "[WARN", "NOTE:")) else
-               "pass" if any(w in upper for w in ("[PASS", "[OK", "[SAME", "[DONE", "PASSED")) else "")
-        log.configure(state="normal")
-        log.insert("end", line + "\n", tag)
-        log.see("end")
-        log.configure(state="disabled")
+    def push_line(msg: str) -> None:
+        while lines.full():
+            try:
+                lines.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            lines.put_nowait(str(msg))
+        except queue.Full:
+            pass
 
-    # -------------------------------------------------------------- settings for the oracle's engine
-    fields = {}
+    sidebar = tk.Frame(
+        outer,
+        background=colors["panel"],
+        width=220,
+        highlightthickness=1,
+        highlightbackground=colors["border"],
+        padx=8,
+        pady=8,
+    )
+    sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+    sidebar.grid_propagate(False)
+    tk.Label(
+        sidebar,
+        text="CONSOLES & HOMEBREW",
+        background=colors["panel"],
+        foreground=colors["muted"],
+        font=("TkDefaultFont", 8, "bold"),
+    ).pack(anchor="w", padx=4, pady=(2, 8))
 
-    def field_var(name, value=""):
-        fields[name] = tk.StringVar(master=frame, value=value)
-        return fields[name]
+    init_cid = normalize_console_id(initial_console)
+    active_cid = tk.StringVar(master=outer, value=init_cid)
+    sidebar_btns: dict[str, tk.Button] = {}
+
+    right_panes = ttk.PanedWindow(outer, orient="vertical")
+    right_panes.grid(row=0, column=1, sticky="nsew")
+
+    top_scroll, workspace = scroll_area(right_panes, colors, padding=8)
+    workspace.columnconfigure(0, weight=1)
+    right_panes.add(top_scroll, weight=3)
+
+    hdr_var = tk.StringVar(master=outer, value=get_page_spec(init_cid).header)
+    ttk.Label(workspace, textvariable=hdr_var, style="Title.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+
+    default_pack_label = next(iter(gpu_mem_oracle_tests.PACK_LABELS.values()))
+    default_cod3_label = next(iter(cod3_oracle_tests.PACK_LABELS.values()))
+    folder_var = tk.StringVar(master=outer, value=getattr(base_settings(), "oracle_dir", ""))
+    use_ps3 = tk.BooleanVar(master=outer, value=True)
+    use_360 = tk.BooleanVar(master=outer, value=True)
+    # Direct-to-PS4 MUST default to GoldHEN FTP :2121 (PS4 does not run GLK1 :8083 natively)
+    use_glk1 = tk.BooleanVar(master=outer, value=False)
+    default_global_work = str(build_work.default_work_root(base_settings()))
+    fields: dict[str, tk.StringVar] = {}
+    for fname, default in (
+        ("global_work_dir", default_global_work),
+        ("ps4_work_dir", ""),
+        ("ps3_work_dir", ""),
+        ("x360_work_dir", ""),
+        ("ps2_work_dir", ""),
+        ("og_xbox_work_dir", ""),
+        ("ps3_ip", ""),
+        ("port", "8080"),
+        ("ftp_user", "anonymous"),
+        ("ftp_pass", ""),
+        ("x360_ip", ""),
+        ("x360_port", "8080"),
+        ("x360_usb", ""),
+        ("x360_is_e", ""),
+        ("x360_ftp_profile", "aurora"),
+        ("x360_ftp_user", "xboxftp"),
+        ("x360_ftp_pass", "xboxftp"),
+        ("ps4_ip", os.environ.get("PS4_IP", "")),
+        ("ps4_ftp_port", "2121"),
+        ("ps4_glk1_port", "8083"),
+        ("ps4_title_id", "GRLCCST01"),
+        ("ps4_build_mode", "dual"),
+        ("ps4_revision", "slim_20xx_22xx"),
+        ("ps4_free_gib", "150"),
+        ("ps4_embed_models", ""),
+        ("ps4_existing_pkg", ""),
+        ("ps4_repo", ""),
+        ("ps4_builder_bin", ""),
+        ("ps2_usb", ""),
+        ("ps2_ip", ""),
+        ("og_xbox_ip", ""),
+        ("og_xbox_ftp_user", "xbox"),
+        ("og_xbox_ftp_pass", "xbox"),
+        ("og_xbox_op", "add"),
+        ("og_xbox_a", "1.5"),
+        ("og_xbox_b", "2.25"),
+        ("og_xbox_cw", "0x027F"),
+        ("ps3_gpu_pack", default_pack_label),
+        ("x360_gpu_pack", default_pack_label),
+        ("ps3_cod3_pack", default_cod3_label),
+        ("x360_cod3_pack", default_cod3_label),
+    ):
+        fields[fname] = tk.StringVar(master=outer, value=default)
 
     def current_settings():
-        from dataclasses import replace
         s = replace(base_settings(), oracle_dir=folder_var.get().strip())
         s.base_dir = str(Path(settings_file).parent)
         return s
 
-    def cfg():
-        data = {name: var.get().strip() for name, var in fields.items()}
-        data["ftp_pass"] = fields["ftp_pass"].get()          # a password may start or end with a space
+    def cfg_dict() -> dict[str, str]:
+        data = {k: v.get().strip() for k, v in fields.items()}
+        data["ftp_pass"] = fields["ftp_pass"].get()
         data["ftp_user"] = data["ftp_user"] or "anonymous"
         data["use_ps3"] = "1" if use_ps3.get() else "0"
         data["use_360"] = "1" if use_360.get() else "0"
         return data
 
-    def backend():
-        """The engine, or None after saying why not."""
+    def get_backend():
         if state["backend"] is None:
             try:
                 state["backend"] = consoles.builder(current_settings())
-            except Exception as e:  # noqa: BLE001 - say it, don't crash the window
-                show(f"[FAIL] {e}")
+            except Exception as exc:  # noqa: BLE001
+                push_line(f"[WARN] Console oracle engine unavailable: {exc}")
                 return None
             c = state["backend"].cfg
             saved = consoles.builder_saved(current_settings())
-            for name, var in fields.items():
-                # Before anything is saved the engine fills in example addresses: show blanks instead.
-                var.set(c.get(name, "") if saved or name not in ("ps3_ip", "x360_ip") else "")
+            for name in ("ps3_ip", "port", "ftp_user", "ftp_pass", "x360_ip", "x360_port", "x360_usb", "x360_is_e"):
+                fields[name].set(c.get(name, "") if saved or name not in ("ps3_ip", "x360_ip") else "")
             use_ps3.set(c.get("use_ps3", "1") != "0")
             use_360.set(c.get("use_360", "1") != "0")
             state["secrets"] = consoles.secrets_in(c)
             state["log_index"] = 0
         return state["backend"]
 
-    def save_settings():
-        b = backend()
-        if b:
-            b.save_cfg(cfg())
+    def save_backend_cfg():
+        b = get_backend()
+        if b is not None:
+            b.save_cfg(cfg_dict())
             state["secrets"] = consoles.secrets_in(b.cfg)
-            wake.set()                    # check the consoles with the new settings now
+            wake.set()
         return b
 
-    def use_folder():
-        try:
-            config.set_value_in_file(settings_file, "oracle_dir", folder_var.get().strip())
-        except (OSError, ValueError) as e:
-            show(f"[FAIL] not saved: {e}")
+    def run_bg(title: str, fn: Callable[[], None], *, confirm: str | None = None) -> None:
+        if confirm and not messagebox.askyesno(title, confirm, parent=outer):
             return
-        state["backend"] = None
-        problem = consoles.builder_problem(current_settings())
-        if problem:
-            show(f"[WARN] {problem}")
-        elif backend():
-            show("[OK] Oracle folder saved. Start with page 1.")
-
-    def browse_folder():
-        chosen = filedialog.askdirectory(parent=frame, initialdir=str(Path.home()),
-                                         title="The oracle's folder (it has tools/oracle_client.py)")
-        if chosen:
-            folder_var.set(chosen)
-            use_folder()
-
-    ttk.Button(top, text="Browse", command=browse_folder).grid(row=0, column=2, padx=(6, 0))
-    ttk.Button(top, text="Use this folder", command=use_folder).grid(row=0, column=3, padx=(6, 0))
-    ticks = ttk.Frame(top)
-    ticks.grid(row=2, column=1, columnspan=3, sticky="w", pady=(6, 0))
-    ttk.Label(top, text="Consoles").grid(row=2, column=0, sticky="nw", pady=(6, 0))
-    # One per line, so neither is cut off in a narrow window.
-    ttk.Checkbutton(ticks, text="PlayStation 3 (custom firmware or HEN, with webMAN MOD)",
-                    variable=use_ps3).pack(anchor="w")
-    ttk.Checkbutton(ticks, text="Xbox 360 (any model that can start XeLL)", variable=use_360).pack(anchor="w")
-
-    def start(title, work, *, needs_runtime=False, confirm=None):
-        """Runs one of the engine's steps. `work(engine, settings_dict)` starts it (the engine runs it in the
-        background and reports in the Details box)."""
-        if confirm and not messagebox.askyesno(title, confirm, parent=frame):
+        if state["busy"]:
+            push_line("[WARN] Another step is already running; wait for it to finish.")
             return
-        b = save_settings()
-        if not b:
-            return
-        if b.busy or state["busy"]:
-            show("[WARN] another step is still running; wait for it to finish.")
-            return
-        show(f"--- {title} ---")
-        data = cfg()
+        push_line(f"--- {title} ---")
 
-        def run():
+        def _worker() -> None:
             state["busy"] = True
             try:
-                if needs_runtime and not consoles.prepare_runtime(current_settings(), lines.put):
-                    return
-                work(b, data)
-            except (ValueError, RuntimeError) as e:
-                lines.put(f"[FAIL] {e}")
-            except Exception as e:  # noqa: BLE001
-                lines.put(f"[FAIL] {type(e).__name__}: {e}")
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                push_line(f"[FAIL] {type(exc).__name__}: {logs.mask(exc)}")
             finally:
                 state["busy"] = False
-        threading.Thread(target=run, daemon=True).start()
 
-    def wait_for_engine(b, started):
-        """Waits for the engine's background step to end. Returns the log lines it wrote."""
-        while b.busy:
-            time.sleep(0.5)
-        with b.lock:
-            return list(b.logs[-80:])
+        threading.Thread(target=_worker, daemon=True, name="garlic-console-worker").start()
 
-    def ps3_steps(install):
-        """The PS3 in one go: get the tools (only the first time), build the .pkg, and (install=True) send it to the
-        PS3 through webMAN MOD and start its install. Each step must really have worked before the next starts."""
-        def work(b, data):
-            def say(text):
-                lines.put(text)
-            if not b.get_state()["toolchain"].startswith("Ready"):
-                say("Step 1 of 3: getting the PS3 tools (only this first time; a few minutes)...")
-                b.action_setup(data)
-                wait_for_engine(b, time.time())
-                if not b.get_state()["toolchain"].startswith("Ready"):
-                    say("[FAIL] The PS3 tools didn't download. The Details above say why (often: no internet).")
-                    return
-            else:
-                say("Step 1 of 3: the PS3 tools are already here.")
-            say("Step 2 of 3: making the PS3 package (.pkg)...")
-            began = time.time()
-            b.action_build(data)
-            wait_for_engine(b, began)
-            pkg = b.get_best_pkg()
-            if pkg is None or pkg.stat().st_mtime < began - 2:
-                say("[FAIL] The package wasn't made. The Details above say why.")
-                return
-            say(f"[OK] Package made: {pkg.name}, in {pkg.parent}")
-            if not install:
-                say("Done. To install it from a USB stick: page 3, Copy the .pkg to a USB stick.")
-                frame.after(0, lambda: open_folder(pkg.parent))
-                return
-            if not str(data.get("ps3_ip", "")).strip():
-                say("[WARN] The package is made, but the PS3's address is empty, so it can't be sent. Put the "
-                    "address on page 1 (on the PS3: Settings > Network Settings > Settings and Connection Status "
-                    "List, the IP Address line), then press Send to PS3 on page 3.")
-                return
-            say("Step 3 of 3: sending it to the PS3 and installing it with webMAN MOD...")
-            b.action_deploy(data)
-            log = wait_for_engine(b, time.time())
-            if any("[FTP OK]" in line for line in log):
-                say("[OK] Sent and installing. On the PS3: wait for the install to finish, then start "
-                    "\"PS3 Math Oracle\" from the Game column of the XMB.")
-            else:
-                say("[FAIL] It couldn't be sent. Check that the PS3 is on, webMAN MOD is running, and the address "
-                    "and webMAN user/password on page 1 are right. Or install from a USB stick (page 3).")
-        return work
+    deck_holder = ttk.Frame(workspace)
+    deck_holder.grid(row=1, column=0, sticky="ew")
+    deck_holder.columnconfigure(0, weight=1)
 
-    def x360_steps():
-        """The 360 in one go: get the tools (only the first time: 30 to 90 minutes), build the program, copy it to
-        the USB stick as xenon.elf. Each step must really have worked before the next starts."""
-        def work(b, data):
-            say = lines.put
-            stick = str(data.get("x360_usb", "")).strip()
-            if not stick:
-                say("[FAIL] Pick the USB stick first: page 1, USB stick, Browse.")
-                return
-            problem = xell_problem(stick)
-            if problem:
-                say(f"[FAIL] {problem}")
-                return
-            if b.get_state()["x360_toolchain"] != "Ready":
-                say("Step 1 of 3: getting the Xbox 360 tools (only this first time; 30 to 90 minutes)...")
-                b.action_x360_toolchain(data)
-                wait_for_engine(b, time.time())
-                if b.get_state()["x360_toolchain"] != "Ready":
-                    say("[FAIL] The 360 tools weren't made. The Details above say why.")
-                    return
-            else:
-                say("Step 1 of 3: the 360 tools are already here.")
-            say("Step 2 of 3: building the 360 program...")
-            b.action_x360_build(data)
-            log = wait_for_engine(b, time.time())
-            if b.get_state()["x360_elf"] == "Not built" or any("[ERROR]" in line for line in log[-20:]):
-                say("[FAIL] The 360 program wasn't built. The Details above say why.")
-                return
-            say("Step 3 of 3: copying it to the USB stick as xenon.elf...")
-            b.action_x360_deploy(data)
-            say("[OK] On the stick. Now: eject it, plug it into the 360 with a network cable in, and start XeLL "
-                "(page 3 shows how). The TV shows the oracle's address.")
-        return work
+    def make_card(parent_w, title: str) -> ttk.Frame:
+        box = tk.Frame(
+            parent_w,
+            background=colors["panel"],
+            highlightthickness=1,
+            highlightbackground=colors["border"],
+            padx=12,
+            pady=10,
+        )
+        box.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            box,
+            text=title,
+            background=colors["panel"],
+            foreground=colors["fg"],
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        inner = ttk.Frame(box)
+        inner.pack(fill="x")
+        inner.columnconfigure(1, weight=1)
+        return inner
 
-    def copy_x360():
-        problem = xell_problem(fields["x360_usb"].get().strip()) if fields["x360_usb"].get().strip() else \
-            "Pick the USB stick first: page 1, USB stick, Browse."
-        if problem:
-            show(f"[FAIL] {problem}")
-            return
-        start("Copy to USB stick", lambda e, d: e.action_x360_deploy(d))
+    def _add_row(parent_f, r: int, label: str, var: tk.StringVar, *, secret: bool = False, browse: str | None = None):
+        ttk.Label(parent_f, text=label).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=3)
+        entry = ttk.Entry(parent_f, textvariable=var, show="•" if secret else "")
+        entry.grid(row=r, column=1, sticky="ew", pady=3)
+        if browse == "dir":
+            ttk.Button(
+                parent_f,
+                text="Browse...",
+                command=lambda v=var: v.set(filedialog.askdirectory(parent=outer) or v.get()),
+            ).grid(row=r, column=2, padx=(6, 0), pady=3)
+        elif browse == "file":
+            ttk.Button(
+                parent_f,
+                text="Browse...",
+                command=lambda v=var: v.set(filedialog.askopenfilename(parent=outer) or v.get()),
+            ).grid(row=r, column=2, padx=(6, 0), pady=3)
+        elif browse == "pkg":
+            ttk.Button(
+                parent_f,
+                text="Browse...",
+                command=lambda v=var: v.set(
+                    filedialog.askopenfilename(
+                        parent=outer,
+                        filetypes=[("PS4 Package", "*.pkg"), ("All files", "*.*")],
+                    )
+                    or v.get()
+                ),
+            ).grid(row=r, column=2, padx=(6, 0), pady=3)
+        return entry
 
-    def open_folder(path):
-        from .gui import open_file
+    def _resolve_console_work_dir(cid: str, *, subdir: str = "") -> Path:
+        key = f"{cid}_work_dir"
+        override_val = fields[key].get().strip() if key in fields else ""
+        global_val = fields["global_work_dir"].get().strip()
+        return build_work.resolve_work_dir(
+            cid,
+            override=override_val or None,
+            global_work_dir=global_val or None,
+            settings=current_settings(),
+            subdir=subdir,
+            create=True,
+        )
+
+    def _run_ps4_one_click(deliver_ftp: bool) -> None:
+        ps4_ip = fields["ps4_ip"].get().strip()
+        tid = fields["ps4_title_id"].get().strip() or "GRLCCST01"
+        ftp_port = int(fields["ps4_ftp_port"].get().strip() or "2121")
+        glk1_port = int(fields["ps4_glk1_port"].get().strip() or "8083")
+        enc = bool(use_glk1.get())
+        existing_pkg = fields["ps4_existing_pkg"].get().strip() or None
+        build_mode = fields["ps4_build_mode"].get().strip() or "dual"
+        embed_models = [s.strip() for s in fields["ps4_embed_models"].get().split(",") if s.strip()]
         try:
-            open_file(path)
-        except OSError:
-            pass
-
-    def copy_to_usb():
-        b = state["backend"] or save_settings()
-        if not b:
-            return
-        pkg = b.get_best_pkg()
-        if pkg is None:
-            show("[WARN] There is no .pkg yet. Press Only make the .pkg file (page 2) first.")
-            return
-        stick = filedialog.askdirectory(parent=frame, initialdir=str(Path.home()),
-                                        title="Pick the USB stick (FAT32): the .pkg goes in its top folder")
-        if not stick:
-            return
-        target = Path(stick) / "ps3-math-node.pkg"
+            ps4_free_gib = float(fields["ps4_free_gib"].get().strip() or "150")
+        except ValueError:
+            ps4_free_gib = 150.0
+        remote_name = Path(existing_pkg).name if existing_pkg else "Garlic-LLM-Custom.pkg"
+        remote_ftp = f"/data/pkg/{remote_name}"
         try:
-            import shutil
-            shutil.copyfile(pkg, target)
-        except OSError as e:
-            show(f"[FAIL] Couldn't copy to the stick: {e}")
+            ps4_work = _resolve_console_work_dir("ps4")
+        except ValueError as exc:
+            push_line(f"[FAIL] Invalid PS4 work/temp directory: {exc}")
             return
-        show(f"[OK] Copied to {target}. Eject the stick, plug it into the PS3 (the right-most USB port if it isn't found), then on the "
-             "XMB: Game > Package Manager > Install Package Files > Standard > PS3 Math Oracle.")
-
-    def step_button(parent, text, command):
-        b = ttk.Button(parent, text=text, command=command)
-        step_buttons.append(b)
-        return b
-
-    def page(title):
-        outer, p = scroll_area(steps, colors, padding=10, height=170)      # scrolls when the window is short
-        steps.add(outer, text=title)
-        return p
-
-    def box(parent, title):
-        b = ttk.Frame(parent)
-        b.pack(fill="x", pady=(0, 10))
-        ttk.Label(b, text=title, style="Heading.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
-        return b
-
-    def row(b, r, caption, widget, note="", note_below=False):
-        ttk.Label(b, text=caption).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
-        widget.grid(row=r, column=1, columnspan=2 if note_below else 1, sticky="w", pady=2)
-        if note and note_below:          # a wide widget: its note goes under it, not far off to the right
-            ttk.Label(b, text=note, style="Muted.TLabel").grid(row=r + 1, column=1, columnspan=2, sticky="w")
-        elif note:
-            ttk.Label(b, text=note, style="Muted.TLabel").grid(row=r, column=2, sticky="w", padx=(8, 0))
-
-    # -------------------------------------------------------------- 1 Settings
-    p1 = page("1  Settings")
-    finder = ttk.Frame(p1)
-    finder.pack(fill="x", pady=(0, 8))
-
-    def find():
-        # Never a silent button (owner 12-08: "the find my console one seems like it doesn't work anymore"): every
-        # failure, expected or not, is said in Details and kept in console-oracle.log.
-        try:
-            b = save_settings()
-        except Exception as e:  # noqa: BLE001 - say it, don't fail silently
-            show(f"[FAIL] couldn't save the settings before searching: {type(e).__name__}: {e}")
-            return
-        if not b:
-            return              # backend() already said why
-        show("Searching your own network for running oracles and model servers...")
-
-        def run():
-            try:
-                found = b.find_consoles()
-            except (ValueError, RuntimeError, OSError) as e:
-                lines.put(f"[FAIL] couldn't search for consoles: {e}")
-            except Exception as e:  # noqa: BLE001 - an unexpected error used to end the search silently
-                lines.put(f"[FAIL] the console search stopped: {type(e).__name__}: {e}")
-            else:
+        stage_root = ps4_work / "stage"
+        suite_oracles = _collect_network_oracles()
+        target_str = (
+            f"glk1://{ps4_ip}:{glk1_port}/{remote_name} (PC-to-PC GLK1 AEAD Relay)"
+            if enc
+            else f"ftp://{ps4_ip}:{ftp_port}{remote_ftp} (1-stream GoldHEN FTP)"
+        )
+        confirm_msg = (
+            f"Deliver PS4 package ({tid}, mode={build_mode}) via:\n{target_str}\n\n"
+            "Make sure GoldHEN FTP Server (:2121) is enabled, PS4 has >= 2x free HDD space, "
+            "and is NOT actively running an LLM prompt."
+            if deliver_ftp
+            else None
+        )
+        def _ps4_work() -> None:
+            res = studio.run_ps4_auto_build_and_ftp(
+                stage_root=stage_root,
+                title_id=tid,
+                ps4_host=ps4_ip,
+                ftp_port=ftp_port,
+                remote_ftp_path=remote_ftp,
+                secure_port=glk1_port,
+                use_glk1_encrypted=enc,
+                existing_pkg_path=existing_pkg,
+                build_mode=build_mode,
+                embed_models=embed_models,
+                ps4_free_gib=ps4_free_gib,
+                work_dir=ps4_work,
+                builder_bin=fields["ps4_builder_bin"].get().strip() or None,
+                garlic_llm_repo=fields["ps4_repo"].get().strip() or None,
+                deliver_ftp=deliver_ftp,
+                network_oracles=suite_oracles,
+                log_fn=push_line,
+            )
+            pkg_out = (res or {}).get("pkg_path")
+            if pkg_out and Path(pkg_out).exists():
                 try:
-                    frame.after(0, lambda: found_consoles(found))
-                except (RuntimeError, tk.TclError):
-                    pass        # the window is closing
+                    done_p = build_work.promote_to_done(pkg_out, "ps4", settings=current_settings())
+                    push_line(f"[DONE] Saved permanent PS4 build -> {done_p}")
+                except OSError as exc:
+                    push_line(f"[WARN] Could not copy finished .pkg to done/ps4: {exc}")
+
+        run_bg(
+            "PS4 Custom Garlic-LLM Build & Delivery" if deliver_ftp else "PS4 Custom Garlic-LLM Stage / Build",
+            _ps4_work,
+            confirm=confirm_msg,
+        )
+
+    def _cleanup_ps4_remote_pkg() -> None:
+        ps4_ip = fields["ps4_ip"].get().strip()
+        ftp_port = int(fields["ps4_ftp_port"].get().strip() or "2121")
+        existing_pkg = fields["ps4_existing_pkg"].get().strip()
+        remote_name = Path(existing_pkg).name if existing_pkg else "Garlic-LLM-Custom.pkg"
+        remote_ftp = f"/data/pkg/{remote_name}"
+        if not ps4_ip:
+            push_line("[FAIL] Enter PS4 LAN IP first.")
+            return
+        run_bg(
+            "Cleanup Staged PS4 .pkg",
+            lambda: push_line(
+                f"[OK] Deleted staged PKG: {ps4_pkg_builder.cleanup_remote_pkg_via_ftp(ps4_ip, remote_ftp, port=ftp_port)}"
+            ),
+            confirm=f"Delete {remote_ftp} from {ps4_ip}:{ftp_port} to reclaim HDD space?",
+        )
+
+    def _open_ps4_pkg_window() -> None:
+        from . import ps4_pkg_creator_gui
+        win = tk.Toplevel(outer)
+        try:
+            stage_dir = _resolve_console_work_dir("ps4", subdir="stage")
+        except ValueError:
+            stage_dir = None
+        ps4_pkg_creator_gui.Ps4PkgCreatorGui(win, default_stage_root=stage_dir)
+
+    def _open_ps4_custom_studio() -> None:
+        studio_script = Path(__file__).resolve().parent / "ps4_custom_pkg_studio.py"
+        if not studio_script.is_file():
+            push_line(f"[WARN] Custom Multi-Model Studio script not found: {studio_script}")
+            return
+        try:
+            ps4_work = _resolve_console_work_dir("ps4")
+            subprocess.Popen([sys.executable, str(studio_script)], env=build_work.build_subprocess_env(ps4_work))
+            push_line(f"[OK] Launched PS4 Custom Multi-Model Studio (work dir: {ps4_work}).")
+        except (OSError, ValueError) as exc:
+            push_line(f"[FAIL] Could not launch PS4 Custom Multi-Model Studio: {exc}")
+
+    def _ps3_one_click(install: bool) -> None:
+        def _work() -> None:
+            ps3_tmp = _resolve_console_work_dir("ps3", subdir="tmp")
+            prev_tmp = os.environ.get("GARLIC_ORACLE_TMPDIR")
+            os.environ["GARLIC_ORACLE_TMPDIR"] = str(ps3_tmp)
             try:
-                find_model_servers()
-            except Exception as e:  # noqa: BLE001
-                lines.put(f"[WARN] the model-server search stopped: {type(e).__name__}: {e}")
-        threading.Thread(target=run, daemon=True).start()
+                b = save_backend_cfg()
+                if not b:
+                    return
+                data = cfg_dict()
+                if not consoles.prepare_runtime(current_settings(), push_line):
+                    return
+                if not b.get_state()["toolchain"].startswith("Ready"):
+                    push_line(f"Step 1/3: downloading PS3 tools (temp: {ps3_tmp})...")
+                    b.action_setup(data)
+                    while b.busy:
+                        time.sleep(0.4)
+                push_line(f"Step 2/3: building PS3 oracle .pkg (temp: {ps3_tmp})...")
+                b.action_build(data)
+                while b.busy:
+                    time.sleep(0.4)
+                if install:
+                    push_line("Step 3/3: uploading & installing on PS3 via webMAN MOD...")
+                    b.action_deploy(data)
+                    while b.busy:
+                        time.sleep(0.4)
+                push_line("[OK] PS3 step finished.")
+            finally:
+                if prev_tmp is None:
+                    os.environ.pop("GARLIC_ORACLE_TMPDIR", None)
+                else:
+                    os.environ["GARLIC_ORACLE_TMPDIR"] = prev_tmp
 
-    def find_model_servers():
-        """The laptops and other model servers too (garlic_queue/find_servers.py): a set-up server found at a new
-        address is saved; a new one is listed. Its key goes only to servers found, never shown."""
-        from . import config as gq_config, find_servers
-        try:
-            s = gq_config.load(str(settings_file), environ={}) if Path(settings_file).is_file() else base_settings()
-            results, new = find_servers.find(s)
-            moved = find_servers.save_moved(s, results, settings_file) if Path(settings_file).is_file() else []
-        except (ValueError, RuntimeError, OSError) as e:
-            lines.put(f"[WARN] couldn't search for model servers: {e}")
-            return
-        for line in find_servers.report_lines(results, new, saved=bool(moved) or not any(
-                state in ("moved", "paired") for state, _ in results.values())):
-            lines.put(line)
-        if moved and on_servers_moved:
-            frame.after(0, lambda: on_servers_moved(moved))
+        run_bg(
+            "Make PS3 Oracle & Install" if install else "Only Build PS3 .pkg",
+            _work,
+            confirm=(f"Build and send PS3 oracle to {fields['ps3_ip'].get().strip() or '(no IP)'}?" if install else None),
+        )
 
-    def found_consoles(found):
-        c = state["backend"].cfg
-        for name in ("ps3_ip", "port", "x360_ip", "x360_port"):
-            fields[name].set(c.get(name, ""))
-        names = [n for w, n in (("ps3", "PS3"), ("x360", "Xbox 360")) if found.get(w)]
-        if names:
-            show("[OK] Found: " + " and ".join(names) + ". Addresses filled in.")
-        elif found.get("unknown"):
-            show("[WARN] A console answered but refused the key: build and install again (pages 2 and 3).")
-        elif found.get("busy"):
-            show("[WARN] A console answered but was too busy to say which one it is (another program is using it). "
-                 "Press Find my consoles again in a moment.")
-        else:
-            show("[WARN] No console answered. Start the oracle app on the console (its TV shows its address), and "
-                 "keep it on the same network as this PC.")
+    def _x360_one_click(*, stage_only: bool = False) -> None:
+        stick = fields["x360_usb"].get().strip()
+        if stick and not stage_only:
+            prob = xell_problem(stick)
+            if prob:
+                push_line(f"[FAIL] {prob}")
+                return
 
-    ttk.Button(finder, text="Find my consoles", command=find).pack(side="left")
-    ttk.Label(finder, text="  Start the oracle app on each console first. Searches your own network only.",
-              style="Muted.TLabel").pack(side="left")
-
-    ps3_box = box(p1, "PlayStation 3")
-    row(ps3_box, 1, "Address", ttk.Entry(ps3_box, textvariable=field_var("ps3_ip"), width=18),
-        "shown on the oracle's TV screen")
-    row(ps3_box, 2, "Port", ttk.Entry(ps3_box, textvariable=field_var("port"), width=8))
-    row(ps3_box, 3, "webMAN user", ttk.Entry(ps3_box, textvariable=field_var("ftp_user"), width=18),
-        "for installing; anonymous is webMAN's default")
-    row(ps3_box, 4, "webMAN password", ttk.Entry(ps3_box, textvariable=field_var("ftp_pass"), width=18, show="•"),
-        "blank if you never set one")
-    x360_box = box(p1, "Xbox 360")
-    row(x360_box, 1, "Address", ttk.Entry(x360_box, textvariable=field_var("x360_ip"), width=18),
-        "shown on the oracle's TV screen")
-    row(x360_box, 2, "Port", ttk.Entry(x360_box, textvariable=field_var("x360_port"), width=8))
-    usb = ttk.Frame(x360_box)
-    ttk.Entry(usb, textvariable=field_var("x360_usb"), width=34).pack(side="left")
-    ttk.Button(usb, text="Browse", command=lambda: fields["x360_usb"].set(filedialog.askdirectory(
-        parent=frame, initialdir=str(Path.home()), title="The USB stick (FAT32)") or fields["x360_usb"].get())).pack(side="left", padx=(6, 0))
-    row(x360_box, 3, "USB stick", usb, "the stick the 360 starts the program from", note_below=True)
-    row(x360_box, 5, "360 E", ttk.Checkbutton(x360_box, text="This 360 is a 360 E (for the Bad Update stick)",
-                                              variable=field_var("x360_is_e"), onvalue="1", offvalue=""))
-
-    def new_keys():
-        b = save_settings()
-        if not b:
-            return
-        if not messagebox.askyesno(
-                "Make new keys", "Make new keys for both consoles?\n\nThe consoles only accept the key built into "
-                "their program, so you must build and install again (pages 2 and 3) afterwards.", parent=frame):
-            return
-        from secrets import choice
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-        b.save_cfg({k: "".join(choice(alphabet) for _ in range(24)) for k in ("api_key", "x360_key")})
-        state["secrets"] = consoles.secrets_in(b.cfg)
-        show("[OK] New keys made and saved (hidden). Build and install again.")
-
-    keys = ttk.Frame(p1)
-    keys.pack(fill="x", pady=(4, 0))
-    ttk.Label(keys, text="Keys: made for you, built into the console programs, never shown.",
-              style="Muted.TLabel").pack(side="left")
-    ttk.Button(keys, text="Make new keys", command=new_keys).pack(side="left", padx=(8, 0))
-    ttk.Button(keys, text="Save settings", command=lambda: save_settings() and show("[OK] Settings saved.")
-               ).pack(side="right")
-
-    # -------------------------------------------------------------- 2 Build
-    p2 = page("2  Build")
-    easy = box(p2, "PS3 the easy way")
-    ttk.Label(easy, wraplength=720, justify="left",
-              text="Turn the PS3 on (to the XMB, with webMAN MOD running) and press the big button. It gets the "
-                   "tools the first time, makes the package and installs it on the PS3. Takes a few minutes the "
-                   "first time, under a minute after that.").grid(row=1, column=0, columnspan=3, sticky="w")
-    big = ttk.Button(easy, text="Make the PS3 app and install it", style="Big.TButton", command=lambda: start(
-        "Make and install on the PS3", ps3_steps(install=True), needs_runtime=True,
-        confirm="This downloads the PS3 tools into the oracle's folder the first time (about 3 GB), makes the "
-                f"package and installs it on the PS3 at {fields['ps3_ip'].get().strip() or '(no address yet)'}. "
-                "Go?"))
-    step_buttons.append(big)
-    big.grid(row=2, column=0, sticky="w", pady=(6, 2))
-    only = step_button(easy, "Only make the .pkg file", lambda: start(
-        "Make the PS3 package", ps3_steps(install=False), needs_runtime=True))
-    only.grid(row=2, column=1, sticky="w", padx=(10, 0))
-    easy360 = box(p2, "Xbox 360 the easy way")
-    ttk.Label(easy360, wraplength=720, justify="left",
-              text="Plug the USB stick into this PC (pick it on page 1) and press the big button. It gets the tools "
-                   "the first time (30 to 90 minutes, once), builds the program and puts it on the stick as "
-                   "xenon.elf. Then start XeLL on the 360 with the stick in (page 3).").grid(
-        row=1, column=0, columnspan=3, sticky="w")
-    big360 = ttk.Button(easy360, text="Make the 360 program and put it on the stick", style="Big.TButton",
-                        command=lambda: start(
-                            "Make the 360 program", x360_steps(), needs_runtime=True,
-                            confirm="This builds the Xbox 360 tools into the oracle's folder the first time (30 to "
-                                    "90 minutes, about 12 GB while building), builds the program and copies it to "
-                                    f"{fields['x360_usb'].get().strip() or '(no stick picked yet)'} as xenon.elf. "
-                                    "Go?"))
-    step_buttons.append(big360)
-    big360.grid(row=2, column=0, sticky="w", pady=(6, 2))
-
-    def badupdate_stick(b, data):
-        # A stock 360 starts XeLL through Bad Update (console-oracle README, "Bad Update"). The oracle's builder
-        # fills the stick from the user's own downloads in x360/badupdate/; an older oracle folder lacks the step.
-        if not hasattr(b, "action_x360_badupdate_usb"):
-            lines.put("[FAIL] This oracle folder is older than the Bad Update stick step. Update the console-oracle "
-                      "folder (it comes with garlic-queue), or make the stick with BadBuilder (README: Bad Update).")
-            return
-        b.action_x360_badupdate_usb(data)
-    ttk.Label(easy360, wraplength=720, justify="left", style="Muted.TLabel",
-              text="A 360 without RGH/JTAG or Peer Pressure: first make the Bad Update stick. Put your downloads in "
-                   "the oracle folder's x360/badupdate/ (its ABOUT.md lists them) and format the stick on the 360. "
-                   "Bad Update has to be started again every time the 360 is turned on.").grid(
-        row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    step_button(easy360, "Or first: make the Bad Update stick (from x360/badupdate/)",
-                lambda: start("Make the Bad Update stick", badupdate_stick)).grid(row=4, column=0, sticky="w",
-                                                                                 pady=(4, 2))
-    ttk.Label(p2, text="Doing it step by step instead:", style="Muted.TLabel").pack(anchor="w", pady=(0, 2))
-    ttk.Label(p2, style="Muted.TLabel", wraplength=720, justify="left",
-              text="Get the tools once, then build. Everything is downloaded into the oracle's folder; nothing is "
-                   "installed on the rest of this PC. Needs about 3 GB free for the PS3 and 12 GB more while the "
-                   "Xbox 360 tools build.").pack(anchor="w", pady=(0, 8))
-    b2 = box(p2, "PlayStation 3")
-    step_button(b2, "1. Get PS3 tools (a few minutes)",
-                lambda: start("Get PS3 tools", lambda e, d: e.action_setup(d), needs_runtime=True)
-                ).grid(row=1, column=0, sticky="w", pady=4)
-    step_button(b2, "2. Build PS3 package",
-                lambda: start("Build PS3 package", lambda e, d: e.action_build(d), needs_runtime=True)
-                ).grid(row=1, column=1, sticky="w", padx=8)
-    b3 = box(p2, "Xbox 360")
-    step_button(b3, "1. Get 360 tools (30 to 90 minutes, once)",
-                lambda: start("Get 360 tools", lambda e, d: e.action_x360_toolchain(d), needs_runtime=True)
-                ).grid(row=1, column=0, sticky="w", pady=4)
-    step_button(b3, "2. Build 360 program",
-                lambda: start("Build 360 program", lambda e, d: e.action_x360_build(d), needs_runtime=True)
-                ).grid(row=1, column=1, sticky="w", padx=8)
-    step_button(p2, "Delete build files (tools are kept)",
-                lambda: start("Delete build files", lambda e, d: e.action_clean(),
-                              confirm="Delete the built console programs and temporary files? The tools are kept, "
-                                      "so building again is quick.")).pack(anchor="w")
-
-    # -------------------------------------------------------------- 3 Install
-    p3 = page("3  Install")
-    b4 = box(p3, "PlayStation 3")
-    ttk.Label(b4, style="Muted.TLabel", justify="left",
-              text="With the PS3 on the XMB and webMAN MOD running, this sends the package and starts its install.\n"
-                   "Then start \"PS3 Math Oracle\" from the XMB; its screen shows its address.").grid(
-        row=1, column=0, sticky="w")
-    sends = ttk.Frame(b4)
-    sends.grid(row=2, column=0, sticky="w", pady=4)
-    step_button(sends, "Send to PS3", lambda: start(
-        "Send to PS3", lambda e, d: e.action_deploy(d),
-        confirm=f"Send the oracle package to the PS3 at {fields['ps3_ip'].get()} and start its install?")
-                ).pack(side="left")
-    step_button(sends, "No network? Copy the .pkg to a USB stick", copy_to_usb).pack(side="left", padx=(8, 0))
-    b5 = box(p3, "Xbox 360")
-    ttk.Label(b5, style="Muted.TLabel", justify="left",
-              text="1. Plug in the USB stick (page 1 names it) and press Copy: the program becomes xenon.elf on it.\n"
-                   "2. Start XeLL on the 360 with the stick and a network cable plugged in (RGH/JTAG: boot XeLL; "
-                   "Peer Pressure: eject button; Bad Update: XeLL Launch).\n"
-                   "3. XeLL starts the oracle; the TV shows its address and board.").grid(row=1, column=0, sticky="w")
-    step_button(b5, "Copy to USB stick", copy_x360).grid(row=2, column=0, sticky="w", pady=4)
-    ttk.Label(p3, text="What goes where (scroll for the Xbox 360)", style="Heading.TLabel").pack(anchor="w")
-    from .gui import set_text, text_box
-    where_box, where = text_box(p3, colors, height=10, read_only=True)
-    where.configure(wrap="none", font=("TkFixedFont", 9))
-    set_text(where, "PLAYSTATION 3\n" + PS3_LAYOUT + "\n\nXBOX 360\n" + X360_LAYOUT)
-    where_box.pack(fill="both", expand=True, pady=(2, 10))
-
-    # -------------------------------------------------------------- 4 Test
-    p4 = page("4  Test")
-    ttk.Label(p4, style="Muted.TLabel", wraplength=720, justify="left",
-              text="Self-test checks answers the processor's specification defines; run it first. Compare runs the "
-                   "same inputs on both consoles and lists every difference. Speed test shows cases per second."
-              ).pack(anchor="w", pady=(0, 8))
-    tests = ttk.Frame(p4)
-    tests.pack(anchor="w")
-    for col, (text, work) in enumerate((
-            ("Self-test PS3", lambda e, d: e.action_selftest(d, "ps3")),
-            ("Self-test 360", lambda e, d: e.action_selftest(d, "x360")),
-            ("Compare PS3 vs 360", lambda e, d: e.action_compare(d)),
-            ("Speed test PS3", lambda e, d: e.action_speedtest(d, "ps3")),
-            ("Speed test 360", lambda e, d: e.action_speedtest(d, "x360")))):
-        step_button(tests, text, lambda t=text, w=work: start(t, w, needs_runtime=True)).grid(
-            row=col // 3, column=col % 3, sticky="w", padx=(0, 8), pady=4)
-    pages = ttk.Frame(p4)
-    pages.pack(anchor="w", pady=(8, 0))
-
-    def open_logs():
-        from .gui import open_file
-        if logs.folder():
-            open_file(logs.folder())
-        else:
-            show("[WARN] the logs folder can't be written.")
-
-    def open_page(ip_name, port_name):
-        ip, port = fields[ip_name].get().strip(), fields[port_name].get().strip()
-        url = consoles.private_url(f"http://{ip}:{port}")
-        if url:
-            webbrowser.open(url + "/")
-        else:
-            show("[WARN] That console has no private-network address yet (page 1).")
-
-    ttk.Button(pages, text="Open the logs folder", command=lambda: open_logs()).pack(side="right")
-    ttk.Button(pages, text="Open the PS3's page", command=lambda: open_page("ps3_ip", "port")).pack(side="left")
-    ttk.Button(pages, text="Open the 360's page", command=lambda: open_page("x360_ip", "x360_port")).pack(
-        side="left", padx=(8, 0))
-    ttk.Label(p4, style="Muted.TLabel", wraplength=720, justify="left",
-              text="Agent apps and the terminal reach the consoles too: garlic-queue oracle ... and the oracle_* "
-                   "tools (README section 9b).").pack(anchor="w", pady=(10, 0))
-
-    # Unticked consoles: their boxes are greyed out.
-    def follow_ticks(*_):
-        for b, on in ((ps3_box, use_ps3.get()), (easy, use_ps3.get()), (b2, use_ps3.get()), (b4, use_ps3.get()),
-                      (x360_box, use_360.get()), (easy360, use_360.get()), (b3, use_360.get()), (b5, use_360.get())):
-            for w in b.winfo_children():
-                if isinstance(w, (ttk.Entry, ttk.Button)):
-                    w.state(["!disabled"] if on else ["disabled"])
-                for inner in w.winfo_children():
-                    if isinstance(inner, (ttk.Entry, ttk.Button)):
-                        inner.state(["!disabled"] if on else ["disabled"])
-        watch = {"ps3": use_ps3.get(), "x360": use_360.get()}
-        if watch != state["watch"]:
-            state["watch"] = watch
-            wake.set()
-    use_ps3.trace_add("write", follow_ticks)
-    use_360.trace_add("write", follow_ticks)
-
-    # -------------------------------------------------------------- live state
-    def take_snapshot():
-        """What the status thread works from, read here on the window's thread (Tk isn't safe to read from
-        another thread)."""
-        try:
-            settings_now = current_settings()
-        except Exception:  # noqa: BLE001 - a half-typed form: keep the last good one
-            return
-        previous = state["snapshot"]
-        state["snapshot"] = (settings_now, dict(state["watch"]))
-        if previous is None or (previous[0].oracle_dir, previous[1]) != (settings_now.oracle_dir, state["watch"]):
-            wake.set()
-
-    def check_console(settings_now, which, watch):
-        """One console's status, or None when it isn't asked this time (it refused this key already)."""
-        if not watch.get(which):
-            return {"state": "unused"}
-        b = state["backend"]
-        # The builder knows USB links and its own saved settings; without it (Windows, macOS, or not set up
-        # yet) the addresses and keys garlic-queue knows are checked directly. Before anything is saved the
-        # builder holds example addresses, which may be someone else's device on this network: those are
-        # never asked.
-        if b is not None and consoles.builder_saved(settings_now):
-            ident, ask = b.console_ident(which), (lambda: b.console_status(which))
-        else:
-            ident = consoles.console_ident(settings_now, which)
-            ask = (lambda: consoles.console_status(settings_now, which))
-        if ident is not None and state["paused"].get(which) == ident:
-            return None
-        try:
-            st = ask()
-        except Exception:  # noqa: BLE001
-            st = {"state": "offline"}
-        if st.get("state") == "offline" and b is not None and consoles.builder_saved(settings_now):
-            # The builder says "offline" for any missed answer; a busy console (a math feed) or a closed oracle
-            # app is told apart here (consoles.why_silent). Not for a USB link: its bridge is on this PC.
+        def _work() -> None:
+            x360_tmp = _resolve_console_work_dir("x360", subdir="tmp")
+            prev_tmp = os.environ.get("GARLIC_ORACLE_TMPDIR")
+            os.environ["GARLIC_ORACLE_TMPDIR"] = str(x360_tmp)
             try:
-                if not str(b.cfg.get(f"{which}_link", "")).strip() and ident:
-                    st = dict(st, state=consoles.why_silent(ident[0], ident[1]))
-            except Exception:  # noqa: BLE001 - keep "offline"
-                pass
-        if st.get("state") in ("wrong-key", "locked"):
-            state["paused"][which] = ident          # don't knock again with a refused key (it locks this PC out)
-        else:
-            state["paused"].pop(which, None)
-        return st
-
-    def status_loop():
-        """Asks each ticked console how it is every 8 s, or at once after a change."""
-        while True:
-            snapshot = state["snapshot"]
-            if snapshot is not None:
-                settings_now, watch = snapshot
-                for which in ("ps3", "x360"):
+                b = save_backend_cfg()
+                if not b:
+                    return
+                data = cfg_dict()
+                if not consoles.prepare_runtime(current_settings(), push_line):
+                    return
+                if b.get_state()["x360_toolchain"] != "Ready":
+                    push_line(f"Step 1/3: building Xbox 360 libxenon toolchain (temp: {x360_tmp})...")
+                    b.action_x360_toolchain(data)
+                    while b.busy:
+                        time.sleep(0.4)
+                push_line(f"Step 2/3: building xenon_oracle.elf32 (temp: {x360_tmp})...")
+                b.action_x360_build(data)
+                while b.busy:
+                    time.sleep(0.4)
+                staged_dir = None
+                if hasattr(b, "x360_stick_folder"):
+                    staged_dir = b.x360_stick_folder(data)
+                    push_line(f"[OK] Xbox 360 files built in temp & staged: {staged_dir}")
+                    if staged_dir and Path(staged_dir).exists():
+                        try:
+                            done_dir = build_work.promote_to_done(staged_dir, "x360", settings=current_settings())
+                            push_line(f"[DONE] Permanent Xbox 360 build saved -> {done_dir}")
+                        except OSError as exc:
+                            push_line(f"[WARN] Could not copy finished 360 build to done/x360: {exc}")
+                if not stage_only and stick:
+                    push_line(f"Step 3/3: copying xenon.elf to {stick}...")
                     try:
-                        st = check_console(settings_now, which, watch)
-                    except Exception:  # noqa: BLE001 - one bad check must never stop the lights for good
-                        st = {"state": "offline"}
-                    if st is not None:
-                        statuses.put((which, st))
-            wake.wait(8)
+                        b.action_x360_deploy(data)
+                        push_line("[OK] Xbox 360 xenon.elf ready on USB.")
+                    except RuntimeError as exc:
+                        if "switched off" in str(exc).lower():
+                            push_line(
+                                f"[NOTE] Direct USB write is switched off in this version ({exc}). "
+                                + (f"Copy {staged_dir} contents to {stick} with your file manager." if staged_dir else "")
+                            )
+                        else:
+                            raise
+                elif not stick and not stage_only:
+                    push_line("[NOTE] No USB folder selected; built & staged locally on this PC.")
+            finally:
+                if prev_tmp is None:
+                    os.environ.pop("GARLIC_ORACLE_TMPDIR", None)
+                else:
+                    os.environ["GARLIC_ORACLE_TMPDIR"] = prev_tmp
+
+        confirm_msg = (
+            f"Build Xbox 360 oracle and copy/stage for {stick}?"
+            if (stick and not stage_only)
+            else None
+        )
+        run_bg(
+            "Build Xbox 360 Oracle (Local Stage)" if (stage_only or not stick) else "Build Xbox 360 Oracle & Stage USB",
+            _work,
+            confirm=confirm_msg,
+        )
+
+    def _collect_network_oracles() -> dict[str, str]:
+        out = {
+            str(k): str(v.get("url") or "").strip()
+            for k, v in (consoles.consoles(current_settings()) or {}).items()
+            if str((v or {}).get("url") or "").strip()
+        }
+        for k, pk in (("ps3", "port"), ("x360", "x360_port")):
+            if fields[f"{k}_ip"].get().strip():
+                out[k] = f"http://{fields[f'{k}_ip'].get().strip()}:{fields[pk].get().strip() or '8080'}"
+        return out
+
+    def _register_page_light(which: str, widget: Any) -> None:
+        page_lights[which] = widget
+        cached = last_statuses.get(which)
+        if cached is not None:
+            text = STATUS_TEXT.get(cached.get("state"), consoles.light(cached.get("state"))[1])
+            widget.show(cached.get("state"), text)
+
+    page_ctx = SimpleNamespace(
+        tk=tk,
+        ttk=ttk,
+        filedialog=filedialog,
+        messagebox=messagebox,
+        colors=colors,
+        outer=outer,
+        deck_holder=deck_holder,
+        fields=fields,
+        folder_var=folder_var,
+        use_ps3=use_ps3,
+        use_360=use_360,
+        use_glk1=use_glk1,
+        step_buttons=step_buttons,
+        last_reports=last_reports,
+        status_light=status_light,
+        register_page_light=_register_page_light,
+        make_card=make_card,
+        add_row=_add_row,
+        push_line=push_line,
+        run_bg=run_bg,
+        current_settings=current_settings,
+        cfg_dict=cfg_dict,
+        get_backend=get_backend,
+        save_backend_cfg=save_backend_cfg,
+        collect_network_oracles=_collect_network_oracles,
+        run_ps4_one_click=_run_ps4_one_click,
+        cleanup_ps4_remote_pkg=_cleanup_ps4_remote_pkg,
+        open_ps4_pkg_window=_open_ps4_pkg_window,
+        open_ps4_custom_studio=_open_ps4_custom_studio,
+        resolve_work_dir=_resolve_console_work_dir,
+        resolve_done_dir=lambda cid: build_work.resolve_done_dir(cid, settings=current_settings(), create=True),
+        open_done_dir=lambda cid: open_file(build_work.resolve_done_dir(cid, settings=current_settings(), create=True)),
+        ps4_panels=list(ps4_panels or ()),
+        build_panel_tab=build_panel_tab,
+        ps3_one_click=_ps3_one_click,
+        x360_one_click=_x360_one_click,
+    )
+
+    def render_console_page(cid: str) -> None:
+        spec = studio.select_console(cid)
+        active_cid.set(spec.cid)
+        hdr_var.set(spec.header)
+        for k, btn in sidebar_btns.items():
+            btn.configure(
+                background=colors["accent"] if k == spec.cid else colors["panel"],
+                foreground="#ffffff" if k == spec.cid else colors["fg"],
+            )
+        for child in deck_holder.winfo_children():
+            child.destroy()
+        step_buttons.clear()
+        page_lights.clear()
+        console_pages.build_console_page(spec.cid, page_ctx)
+
+    for cid, label, sub in CONSOLE_TARGETS:
+        btn = tk.Button(
+            sidebar,
+            text=f"{label}\n{sub}",
+            anchor="w",
+            justify="left",
+            background=colors["panel"],
+            foreground=colors["fg"],
+            activebackground=colors["select"],
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=8,
+            pady=6,
+            font=("TkDefaultFont", 9),
+            command=lambda c=cid: render_console_page(c),
+        )
+        btn.pack(fill="x", pady=2)
+        sidebar_btns[cid] = btn
+
+    term_frame = ttk.Frame(right_panes)
+    term_hdr = ttk.Frame(term_frame)
+    term_hdr.pack(fill="x", pady=(4, 2))
+    ttk.Label(term_hdr, text="Console Studio Terminal (bounded log)", style="Heading.TLabel").pack(side="left")
+    term_box, log = scrolled(
+        term_frame,
+        lambda p: tk.Text(
+            p,
+            height=3,
+            wrap="word",
+            relief="flat",
+            background=colors["panel"],
+            foreground=colors["fg"],
+            insertbackground=colors["fg"],
+            font=("TkFixedFont", 9),
+            padx=8,
+            pady=6,
+        ),
+    )
+    term_box.pack(fill="both", expand=True)
+    right_panes.add(term_frame, weight=1)
+
+    # Keep the log compact: about 18% of the pane (clamped 80-170 px) and rescale with the window,
+    # until the user drags the divider themselves, after which their choice is kept.
+    sash_state = {"user": False, "auto": False}
+
+    def _fit_log_pane(_event: Any = None) -> None:
+        if sash_state["user"]:
+            return
+        try:
+            total = right_panes.winfo_height()
+            if total < 200:
+                return
+            log_px = max(80, min(170, int(total * 0.18)))
+            sash_state["auto"] = True
+            right_panes.sashpos(0, total - log_px)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            sash_state["auto"] = False
+
+    def _sash_dragged(_event: Any = None) -> None:
+        sash_state["user"] = True
+
+    right_panes.bind("<Configure>", _fit_log_pane, add="+")
+    right_panes.bind("<B1-Motion>", _sash_dragged, add="+")
+    for tag, col in (("pass", LIGHT_COLORS["ok"]), ("fail", LIGHT_COLORS["bad"]), ("warn", LIGHT_COLORS["warn"])):
+        log.tag_configure(tag, foreground=col)
+
+    def _clear_log() -> None:
+        log.configure(state="normal")
+        log.delete("1.0", "end")
+        log.configure(state="disabled")
+        state["log_lines"] = 0
+
+    ttk.Button(term_hdr, text="Clear", command=_clear_log).pack(side="right")
+
+    def show(line: str) -> None:
+        clean = str(line)
+        for sec in state["secrets"]:
+            if sec:
+                clean = clean.replace(sec, "***")
+        clean = logs.mask(clean)
+        console_log.info(clean)
+        upper = clean.upper()
+        tag = (
+            "fail" if any(w in upper for w in ("[FAIL", "[ERROR", "FAILED")) else
+            "warn" if any(w in upper for w in ("[WARN", "NOTE:")) else
+            "pass" if any(w in upper for w in ("[OK", "[PASS", "[DONE")) else ""
+        )
+        log.configure(state="normal")
+        log.insert("end", clean + "\n", tag)
+        state["log_lines"] += 1
+        if state["log_lines"] > MAX_TERMINAL_LINES:
+            log.delete("1.0", f"{TRIM_TERMINAL_LINES + 1}.0")
+            state["log_lines"] = max(0, state["log_lines"] - TRIM_TERMINAL_LINES)
+        log.see("end")
+        log.configure(state="disabled")
+
+    def status_loop() -> None:
+        while not stop_event.is_set():
+            snap = state["snapshot"]
+            if snap is not None and state["active_tab_visible"]:
+                s_now, watch = snap
+                for which in ("ps3", "x360"):
+                    if stop_event.is_set():
+                        break
+                    if not watch.get(which):
+                        st = {"state": "unused"}
+                    else:
+                        try:
+                            st = consoles.console_status(s_now, which)
+                        except Exception:  # noqa: BLE001
+                            st = {"state": "offline"}
+                    while statuses.full():
+                        try:
+                            statuses.get_nowait()
+                        except queue.Empty:
+                            break
+                    try:
+                        statuses.put_nowait((which, st))
+                    except queue.Full:
+                        pass
+            wake.wait(10.0)
             wake.clear()
 
-    console_lines = {}
+    def _on_destroy(_event: Any = None) -> None:
+        stop_event.set()
+        wake.set()
 
-    def poll():
+    outer.bind("<Destroy>", _on_destroy, add="+")
+
+    def poll() -> None:
         try:
-            if not frame.winfo_exists():
+            if stop_event.is_set() or not outer.winfo_exists():
                 return
-        except Exception:  # noqa: BLE001 - the window closed
+            state["active_tab_visible"] = bool(outer.winfo_ismapped())
+            state["snapshot"] = (current_settings(), {"ps3": use_ps3.get(), "x360": use_360.get()})
+        except Exception:  # noqa: BLE001
             return
-        take_snapshot()
-        b = state["backend"]
-        while not lines.empty():
-            show(lines.get_nowait())
-        busy = state["busy"]
-        if b is not None:
-            s = b.get_state(state["log_index"])
-            for line in s["logs"]:
-                show(line)
-            state["log_index"] = s["next_index"]
-            busy = busy or s["busy"]
-            tools_var.set(f"PS3: tools {s['toolchain'].split(' (')[0].lower()}, package {s['pkg'].lower()}.   "
-                          f"Xbox 360: tools {s['x360_toolchain'].lower()}, program {s['x360_elf'].lower()}."
-                          + ("   Working... (see Details)" if busy else ""))
-        while not statuses.empty():
-            which, st = statuses.get_nowait()
+        while True:
+            try:
+                show(lines.get_nowait())
+            except queue.Empty:
+                break
+        while True:
+            try:
+                which, st = statuses.get_nowait()
+            except queue.Empty:
+                break
+            last_statuses[which] = st
             text = STATUS_TEXT.get(st.get("state"), consoles.light(st.get("state"))[1])
-            model = str(st.get("model") or "")
-            console_lines[which] = st.get("state")
-            used = console_use.summary(base_settings().data_path, which).split(": ", 1)[1]
-            lights[which].show(st.get("state"), text + (f" ({model})" if st.get("state") == "online" and model
-                                                        else "") + f"   [{used}]")
+            if which in page_lights:
+                try:
+                    page_lights[which].show(st.get("state"), text)
+                except Exception:  # noqa: BLE001
+                    pass
             if on_status:
                 try:
                     on_status(which, st)
-                except Exception:  # noqa: BLE001 - the window's light failing mustn't stop this tab
+                except Exception:  # noqa: BLE001
                     pass
-        if b is None:
-            problem = consoles.builder_problem(current_settings())
-            say_status(problem and f"Not ready: {problem}" or "")
-        elif not console_lines and not consoles.builder_saved(current_settings()):
-            say_status("Next: fill in page 1 (or press Find my consoles), then Save.")
-        else:
-            say_status("")
-        for button in step_buttons:
-            button.state(["disabled"] if busy else ["!disabled"])
-        if not busy:
-            follow_ticks()
-        frame.after(300, poll)
+        for b in step_buttons:
+            try:
+                b.state(["disabled"] if state["busy"] else ["!disabled"])
+            except Exception:  # noqa: BLE001
+                pass
+        outer.after(350, poll)
 
-    if not consoles.builder_problem(current_settings()):
-        backend()
-    follow_ticks()
-    take_snapshot()
-    threading.Thread(target=status_loop, daemon=True).start()
+    outer.select_console = render_console_page  # type: ignore[attr-defined]
+    outer.active_console = lambda: active_cid.get()  # type: ignore[attr-defined]
+    render_console_page(init_cid)
+    threading.Thread(target=status_loop, daemon=True, name="garlic-console-status").start()
     poll()
     return outer

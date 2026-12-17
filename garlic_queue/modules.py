@@ -5,8 +5,9 @@ one line such as `CALC: 2**32 - 1` and gets the result back; see askloop.py), MC
 docs/ADDING-MODULES.md is the guide; builtin_modules/calculator.py and builtin_modules/logic.py are worked examples.
 
 Where modules come from, in this order:
-  1. BUILTIN: the builtin_modules folder inside the garlic_queue package, then
-  2. modules_path(): your own modules folder. A file there with the same name as a built-in one replaces it.
+  1. BUILTIN: the builtin_modules folder inside the garlic_queue package,
+  2. EXTENDED: shipped extended modules in extended_modules/ (unless disabled in settings), then
+  3. modules_path(): your own modules folder. A file there with the same name as a built-in one replaces it.
 Files whose names start with "_" are skipped. A module that fails to load, has the wrong shape or clashes with
 another gets a `problem` in plain words and is left out (`garlic-queue modules` lists them): it never stops the app.
 
@@ -34,6 +35,7 @@ from .askloop import CUT_NOTE
 # The modules that come with garlic-queue live inside the package, so a pip-installed copy has them too, and your own
 # modules folder (modules_path) holds only yours: it is private, like your settings, and never published.
 BUILTIN = Path(__file__).resolve().parent / "builtin_modules"
+EXTENDED = Path(__file__).resolve().parent / "extended_modules"
 
 WORD = re.compile(r"[A-Z][A-Z0-9_]{1,15}")        # a helper's request word, such as CALC
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{1,47}")   # an MCP tool name, such as calc (snake_case, like the built-in ones)
@@ -64,10 +66,11 @@ def _same(a, b):
         return False
 
 
-def default_folders():
-    """The folders modules are read from, in order: the built-in one, then yours (each read once)."""
+def default_folders(include_extended=True):
+    """The folders modules are read from, in order: built-in, optional extended, then yours (each read once)."""
     out = []
-    for folder in (BUILTIN, modules_path()):
+    cands = (BUILTIN, EXTENDED, modules_path()) if include_extended else (BUILTIN, modules_path())
+    for folder in cands:
         if folder is not None and not any(_same(folder, f) for f in out):
             out.append(folder)
     return out
@@ -110,7 +113,7 @@ def load(folders=None, reserved_tool_names=None):
             files = [p for p in folder.glob("*.py") if p.is_file() and not p.name.startswith("_")]
         except OSError:
             continue                  # a folder that can't be read has no modules
-        builtin = BUILTIN is not None and _same(folder, BUILTIN)
+        builtin = (BUILTIN is not None and _same(folder, BUILTIN)) or (EXTENDED is not None and _same(folder, EXTENDED))
         for path in files:
             chosen[path.name] = (path, builtin)
     found = [_load_file(path, builtin) for _, (path, builtin) in sorted(chosen.items())]
@@ -407,13 +410,20 @@ def _guard(inner, module):
     return _Guarded(inner, module.name, prompt, describe), None
 
 
+def folders_for(settings=None, include_extended=None):
+    """Return module folders ordered for settings (optionally overriding include_extended)."""
+    if include_extended is None:
+        include_extended = bool(getattr(settings, "use_extended_modules", True)) if settings is not None else True
+    return default_folders(include_extended=include_extended)
+
+
 def offers(settings=None, modules=None):
     """[Offer] for each usable module that defines helper(), in file-name order. A word another helper already
     uses (garlic-queue's own, or an earlier module's) is a problem for the later module."""
     settings = config.Settings() if settings is None else settings
     taken = builtin_words()
     out = []
-    for m in load() if modules is None else modules:
+    for m in load(folders_for(settings)) if modules is None else modules:
         make = getattr(m.code, "helper", None)
         if m.problem or make is None:
             continue
@@ -446,10 +456,11 @@ def helpers(settings=None, modules=None):
 
 
 # --------------------------------------------------------------------------- tools for AI agents (MCP)
-def mcp_tools(modules=None, settings=None):
+def mcp_tools(modules=None, settings=None, include_extended=None):
     """The MCP tool descriptions of every usable module (with settings: only the modules that are ready)."""
     out = []
-    for m in load() if modules is None else modules:
+    mods = load(folders_for(settings, include_extended=include_extended)) if modules is None else modules
+    for m in mods:
         if m.problem or (settings is not None and _run_check(m, settings)):
             continue
         out.extend(copy.deepcopy(t) for t in m.tools)    # copies: a caller can't change the cached ones
@@ -480,7 +491,7 @@ def call_tool(name, args, modules=None):
 def describe(modules=None, settings=None):
     """One dict per module: name, file, builtin, about, adds (what it gives the model and agents), problem (something
     to fix, or None) and note (it is fine but not offered now, or None)."""
-    mods = load() if modules is None else modules
+    mods = load(folders_for(settings)) if modules is None else modules
     by_file = {o.module.file: o for o in offers(settings, mods)}
     out = []
     for m in mods:

@@ -1,0 +1,21 @@
+{
+  "track": "decomp",
+  "priority": 5,
+  "jobs": [
+    {
+      "kind": "qa",
+      "name": "PPC big-endian to x86-64 memory load checklist",
+      "prompt": "Give a concise checklist for verifying big-endian PowerPC (Xbox 360 Xenon / PS3 Cell PPU) memory loads and stores when porting to little-endian x86-64 C++: cover lwbrx/stwbrx, unaligned 32-bit/64-bit loads, float byte-swaps, and struct field offsets."
+    },
+    {
+      "kind": "qa",
+      "name": "VMX128 vs Altivec instruction edge cases",
+      "prompt": "List the top 6 subtle differences between Xbox 360 VMX128 and standard PowerPC AltiVec (PS3 PPU) that static recompilation tests should verify against hardware Console Oracle."
+    },
+    {
+      "kind": "qa",
+      "name": "Frame-rate independent game timing rules",
+      "prompt": "Write a short engineering checklist for verifying that a native PC port runs identically at 20, 30, 60, 144 FPS and uncapped without physics drift, input lag changes, or frame-counted timers."
+    }
+  ]
+}

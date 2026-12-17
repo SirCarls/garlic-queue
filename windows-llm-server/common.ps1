@@ -12,7 +12,14 @@ Set-StrictMode -Version 2.0
 # ---------------------------------------------------------------- paths
 $LlmRoot      = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')   # the folder these scripts are in
 $PrismDir     = Join-Path $LlmRoot 'prism'
+$ModelDirFile = Join-Path $LlmRoot 'model-dir.txt'
 $ModelsDir    = Join-Path $LlmRoot 'models'
+if ($env:LLM_MODEL_DIR -and -not [string]::IsNullOrWhiteSpace($env:LLM_MODEL_DIR)) {
+    $ModelsDir = $env:LLM_MODEL_DIR.Trim().Trim('"')
+} elseif (Test-Path -LiteralPath $ModelDirFile) {
+    $customDir = (Get-Content -LiteralPath $ModelDirFile -Raw -ErrorAction SilentlyContinue).Trim().Trim('"')
+    if (-not [string]::IsNullOrWhiteSpace($customDir)) { $ModelsDir = $customDir }
+}
 $SecretsDir   = Join-Path $LlmRoot 'secrets'
 $DownloadsDir = Join-Path $LlmRoot 'downloads'
 $LogsDir      = Join-Path $LlmRoot 'logs'
@@ -246,7 +253,47 @@ function Get-GpuInfo {
 # Profiles BENCH.bat tries, sized to the card's memory.
 function Get-BenchProfiles([int]$TotalMiB) {
     if ($TotalMiB -ge 11000) { return @('Std9BQ6', 'Std9BQ8', 'Std9B4') }
+    if ($TotalMiB -gt 0 -and $TotalMiB -lt 5500) { return @('Std4B') }
     return @('Std4B', 'Std9B', 'Std9B4', 'Fast9B')
+}
+
+function Get-SystemRamInfo {
+    $tot = 0; $free = 0
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        if ($os.TotalVisibleMemorySize) { $tot = [int][math]::Floor($os.TotalVisibleMemorySize / 1024) }
+        if ($os.FreePhysicalMemory)      { $free = [int][math]::Floor($os.FreePhysicalMemory / 1024) }
+    } catch { }
+    return [pscustomobject]@{ TotalMiB = $tot; FreeMiB = $free; UsedMiB = [math]::Max(0, $tot - $free) }
+}
+
+function Get-AnyGpuInfo {
+    $nv = Get-GpuInfo
+    if ($nv) {
+        return [pscustomobject]@{
+            Name = $nv.Name; ComputeCap = $nv.ComputeCap; Driver = $nv.Driver; TotalMiB = $nv.TotalMiB
+            Backend = 'cuda'; GpuType = 'nvidia'; IsIntegrated = $false
+        }
+    }
+    try {
+        $gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -and $_.Name -notmatch 'Microsoft Basic Display|Remote'
+        })
+        if ($gpus.Count -gt 0) {
+            $pick = $gpus | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+            $vram = [int][math]::Floor(([long](Get-Prop $pick 'AdapterRAM' 0)) / 1MB)
+            $n = [string]$pick.Name
+            $isIgpu = ($vram -le 2048) -or ($n -match 'Radeon\(TM\)|Radeon Graphics|UHD|Iris|Vega|APU|Integrated')
+            return [pscustomobject]@{
+                Name = $n; ComputeCap = 0.0; Driver = 0.0; TotalMiB = $vram
+                Backend = 'vulkan'; GpuType = $(if ($isIgpu) { 'igpu_vulkan' } else { 'vulkan' }); IsIntegrated = $isIgpu
+            }
+        }
+    } catch { }
+    return [pscustomobject]@{
+        Name = 'CPU only'; ComputeCap = 0.0; Driver = 0.0; TotalMiB = 0
+        Backend = 'cpu'; GpuType = 'cpu'; IsIntegrated = $true
+    }
 }
 
 function Get-GpuStats {
@@ -280,6 +327,16 @@ function Get-GpuTempLimits {
     } catch { }
     if ($maxOp -gt 50) {
         $stop = [math]::Min($stop, $maxOp - 3); $warn = [math]::Min($warn, $stop - 6); $resume = [math]::Min($resume, $stop - 8)
+    }
+    $cfgFile = Join-Path $LlmRoot 'local-config.json'
+    if (Test-Path -LiteralPath $cfgFile) {
+        try {
+            $lc = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
+            $w = [int](Get-Prop $lc 'warn_c' 0); $st = [int](Get-Prop $lc 'stop_c' 0)
+            if ($st -ge 60 -and $st -lt $stop) { $stop = $st }
+            if ($w -ge 55 -and $w -lt $warn) { $warn = $w }
+            $warn = [math]::Min($warn, $stop - 4); $resume = [math]::Min($resume, $stop - 8)
+        } catch { }
     }
     return [pscustomobject]@{ Warn = [int]$warn; Stop = [int]$stop; Resume = [int]$resume; MaxOperating = $maxOp }
 }

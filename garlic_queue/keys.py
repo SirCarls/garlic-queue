@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import config, logs
 
-KEY_TEXT = re.compile(r"[\x21-\x7e]{6,512}")       # printable, no spaces, at least 6 characters
+KEY_TEXT = re.compile(r"[\x21-\x7e]{6,512}")  # printable, no spaces, at least 6 characters
 
 
 def keys_folder():
@@ -30,13 +30,34 @@ def keys_folder():
 
 def clean_key(text):
     """The key from what was typed or the first line of a key file; ValueError when it can't be one."""
-    key = (text or "").replace("﻿", "").strip().splitlines()[0].strip() if (text or "").strip() else ""
+    key = (text or "").replace("\ufeff", "").strip().splitlines()[0].strip() if (text or "").strip() else ""
     if not key:
         raise ValueError("no key was given")
     if not KEY_TEXT.fullmatch(key):
         raise ValueError("that doesn't look like a key (it must be one word of at least 6 letters, digits or signs, "
                          "with no spaces)")
     return key
+
+
+def _write_key_file(filename: str, key: str) -> Path:
+    folder = keys_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(folder, 0o700)
+    path = folder / filename
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.new")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(key + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+    return path
 
 
 def save(settings_file, key_text, server="main"):
@@ -46,23 +67,25 @@ def save(settings_file, key_text, server="main"):
     logs.add_secret(key)
     if server != "main" and not config.SERVER_NAME.fullmatch(server):
         raise ValueError(f"{server!r} isn't a server name (letters, digits, - and _, starting with a letter)")
-    folder = keys_folder()
-    folder.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(folder, 0o700)
-    path = folder / f"{server}.key"
-    tmp = path.with_name(path.name + ".new")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(key + "\n")
-    os.replace(tmp, path)
-    if os.name == "posix":
-        os.chmod(path, 0o600)
+    path = _write_key_file(f"{server}.key", key)
     del key
     if server == "main":
         config.set_value_in_file(settings_file, "api_key_file", str(path))
     else:
         config.set_server_value_in_file(settings_file, server, "api_key_file", str(path))
+    return path
+
+
+def save_console_key(settings_file, key_text, console_id):
+    """Write a console oracle's key into private storage (0600) and record api_key_file under [consoles.<id>]."""
+    key = clean_key(key_text)
+    logs.add_secret(key)
+    cid = str(console_id or "").strip()
+    if not config.SERVER_NAME.fullmatch(cid):
+        raise ValueError(f"{cid!r} isn't a valid console ID (letters, digits, - and _, starting with a letter)")
+    path = _write_key_file(f"console-{cid}.key", key)
+    del key
+    config.set_console_value_in_file(settings_file, cid, "api_key_file", str(path))
     return path
 
 

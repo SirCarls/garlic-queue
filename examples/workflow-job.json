@@ -1,0 +1,15 @@
+{
+  "id": "example-x360-workflow-001",
+  "title": "sample_game sub_82001000 VMX128 dot-product check",
+  "target": "x360",
+  "rigor": "standard",
+  "prompt": "Review the lifted C++ for sample_game sub_82001000. Verify the vmx128 dot-product sequence and the rlwinm. mask.",
+  "keep": [
+    "original function signature",
+    "big-endian guest memory loads"
+  ],
+  "avoid": [
+    "host std::sin or fast-math approximations",
+    "changing struct field offsets"
+  ]
+}

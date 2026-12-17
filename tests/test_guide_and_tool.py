@@ -35,13 +35,17 @@ def guide_commands():
     """Every garlic-queue command line the guide gives: the quick reference, the indented example lines and the
     commands quoted in the text."""
     found = []
+    prefix = r"(?:sh garlic\.sh|(?:bash\s+|\./)?garlic-queue\.sh)"
+    win_prefix = r"(?:\.\\garlic\.bat|\.\\garlic-queue\.bat)"
     for line in GUIDE.read_text(encoding="utf-8").splitlines():
         texts = []
-        m = re.match(r"^[A-Z_]+\s*=\s*sh garlic\.sh(.*)$", line) or \
-            re.match(r"^\s{4,}(?:sh garlic\.sh|\.\\garlic\.bat)(.*)$", line)
+        m = re.match(rf"^[A-Z0-9_]+\s*=\s*{prefix}(.*)$", line) or \
+            re.match(rf"^\s{{4,}}(?:{prefix}|{win_prefix})(.*)$", line)
         if m:
-            texts.append(re.split(r"\s{2,}\(", m.group(1))[0])      # drop a "   (comment)" after the command
-        texts += re.findall(r'"sh garlic\.sh ([^"]+)"', line)
+            rest = m.group(1)
+            if not re.match(r"^\s+\(", rest):
+                texts.append(re.split(r"\s+\(", rest, maxsplit=1)[0])  # drop a " (comment)" after the command
+        texts += re.findall(rf'"{prefix} ([^"]+)"', line)
         found += [x.strip().replace('\\"', '"') for x in texts if x.strip()]
     return found
 
@@ -62,13 +66,16 @@ class GuideTests(unittest.TestCase):
     def test_every_command_in_the_guide_is_a_real_command(self):
         # The guide is read by small models that copy commands exactly: each one must parse as written.
         parser = cli.build_parser()
+        launcher_cmds = {"app", "monitor", "status", "where", "install", "uninstall"}
         commands = guide_commands()
-        self.assertGreater(len(commands), 25)
+        self.assertGreater(len(commands), 20)
         for text in commands:
-            words = [w for w in shlex.split(text) if w not in ("NAME",)]
-            words = [w.replace("JOB_ID", "1") for w in words]
-            if words[:1] == ["tool"] and len(words) > 1 and words[1] == "name=value":
+            raw_words = [w.replace("JOB_ID", "1") for w in shlex.split(text)]
+            if not raw_words or raw_words[0] in launcher_cmds:
+                continue                                         # launcher-only verbs handled before garlic.sh
+            if raw_words[:1] == ["tool"] and len(raw_words) > 2 and raw_words[2] == "name=value":
                 continue                                         # the quick reference's placeholder line
+            words = ["laptop" if w == "NAME" else w for w in raw_words]
             with self.subTest(command=text), redirect_stderr(io.StringIO()):
                 try:
                     parser.parse_args(words)

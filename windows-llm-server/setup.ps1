@@ -23,9 +23,11 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Fast9B', 'Deep27B', 'Std4B', 'Std9B', 'Std9B4', 'Std9BQ6', 'Std9BQ8', 'Both')][string]$Profile = 'Fast9B',
+    [string]$ModelDir = '',
+    [ValidateSet('Auto', 'Cuda', 'Vulkan', 'Cpu')][string]$Backend = 'Auto',
     [switch]$IncludeMTP,
     # 'latest' or an exact tag such as prism-b12232-f702476. Pinning a tag is recommended once it works.
-    [ValidatePattern('^(pinned|latest|prism-b\d+-[0-9a-f]{6,40})$')][string]$ReleaseTag = 'pinned',
+    [ValidatePattern('^(pinned|latest|(prism-)?b\d+(-[0-9a-f]{6,40})?)$')][string]$ReleaseTag = 'pinned',
     # Only needed if GitHub publishes no digest for an asset. Take these from the official release page.
     [ValidatePattern('^([0-9a-fA-F]{64})?$')][string]$BinarySha256 = '',
     [ValidatePattern('^([0-9a-fA-F]{64})?$')][string]$CudartSha256 = '',
@@ -39,13 +41,38 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$GitHubApi   = 'https://api.github.com/repos/PrismML-Eng/llama.cpp/releases'
-$GitHubDlPfx = 'https://github.com/PrismML-Eng/llama.cpp/releases/download/'
-# Pascal..Ada cards use the CUDA 12.4 build (CUDA 13 drops Pascal). Blackwell (RTX 50-series, compute 10+) needs
-# the CUDA 13 build, because CUDA 12.4 has no kernels for it.
-$gi = Get-GpuInfo
+if ($ModelDir) {
+    $cleanMdir = $ModelDir.Trim().Trim('"')
+    if (-not [string]::IsNullOrWhiteSpace($cleanMdir)) {
+        if (-not $DryRun) {
+            New-Item -ItemType Directory -Force -Path $cleanMdir | Out-Null
+            Set-Content -LiteralPath $ModelDirFile -Value $cleanMdir -Encoding UTF8
+        }
+        $ModelsDir = $cleanMdir
+    }
+}
+
+$gpuAny = Get-AnyGpuInfo
+if ($Backend -eq 'Auto') {
+    if ($gpuAny.Backend -eq 'cuda') { $Backend = 'Cuda' }
+    elseif ($gpuAny.Backend -eq 'vulkan') { $Backend = 'Vulkan' }
+    else { $Backend = 'Cpu' }
+}
+$UseUpstreamLlama = ($Backend -ne 'Cuda')
+if (-not $UseUpstreamLlama -and $gpuAny.Backend -ne 'cuda') {
+    Write-Note 'No NVIDIA GPU detected; switching automatically to Vulkan/CPU backend.'
+    $Backend = if ($gpuAny.Backend -eq 'vulkan') { 'Vulkan' } else { 'Cpu' }
+    $UseUpstreamLlama = $true
+}
+
+$GitHubApi   = if ($UseUpstreamLlama) { 'https://api.github.com/repos/ggml-org/llama.cpp/releases' } else { 'https://api.github.com/repos/PrismML-Eng/llama.cpp/releases' }
+$GitHubDlPfx = if ($UseUpstreamLlama) { 'https://github.com/ggml-org/llama.cpp/releases/download/' } else { 'https://github.com/PrismML-Eng/llama.cpp/releases/download/' }
+$gi = if (-not $UseUpstreamLlama) { Get-GpuInfo } else { $null }
 $UseCuda13 = ($gi -and $gi.ComputeCap -ge 10)
-if ($UseCuda13) {
+if ($UseUpstreamLlama) {
+    $LlamaAssetRx  = if ($Backend -eq 'Vulkan') { '^llama-b\d+-bin-win-vulkan-x64\.zip$' } else { '^llama-b\d+-bin-win-(cpu-)?avx2-x64\.zip$' }
+    $CudartAssetRx = ''
+} elseif ($UseCuda13) {
     $LlamaAssetRx  = '^llama-prism-b\d+-[0-9a-f]+-bin-win-cuda-13\.\d+-x64\.zip$'
     $CudartAssetRx = '^cudart-llama-bin-win-cuda-13\.\d+-x64\.zip$'
 } else {
@@ -60,17 +87,25 @@ if (Test-IsElevated) {
     Write-Note 'You are running elevated. Setup does not need admin; a normal PowerShell window is preferred.'
 }
 if (-not (Test-Path -LiteralPath $CurlExe)) { throw "curl.exe not found at $CurlExe (ships with Windows 10 1803+)." }
-$null = Get-NvidiaSmiPath
-$g = Get-GpuStats
-if ($g) { Write-Ok ("GPU visible: {0} MiB total, {1} MiB used, {2} C" -f $g.TotalMiB, $g.UsedMiB, $g.TempC) }
-$gi0 = Get-GpuInfo
-if ($gi0) {
-    Write-Ok ("GPU: {0}, compute {1}, driver {2}" -f $gi0.Name, $gi0.ComputeCap, $gi0.Driver)
-    if ($gi0.ComputeCap -ge 10 -and $gi0.Driver -gt 0 -and $gi0.Driver -lt 580) {
-        throw "This RTX 50-series card needs NVIDIA driver 580 or newer for the CUDA 13 build (you have $($gi0.Driver)). Update it from nvidia.com/drivers, restart, then run setup again."
+$ramInfo = Get-SystemRamInfo
+Write-Ok ("System RAM: {0} MiB total ({1} MiB free)" -f $ramInfo.TotalMiB, $ramInfo.FreeMiB)
+if (-not $UseUpstreamLlama) {
+    $null = Get-NvidiaSmiPath
+    $g = Get-GpuStats
+    if ($g) { Write-Ok ("GPU visible: {0} MiB total, {1} MiB used, {2} C" -f $g.TotalMiB, $g.UsedMiB, $g.TempC) }
+    $gi0 = Get-GpuInfo
+    if ($gi0) {
+        Write-Ok ("GPU: {0}, compute {1}, driver {2}" -f $gi0.Name, $gi0.ComputeCap, $gi0.Driver)
+        if ($gi0.ComputeCap -ge 10 -and $gi0.Driver -gt 0 -and $gi0.Driver -lt 580) {
+            throw "This RTX 50-series card needs NVIDIA driver 580 or newer for the CUDA 13 build (you have $($gi0.Driver)). Update it from nvidia.com/drivers, restart, then run setup again."
+        }
+    }
+} else {
+    Write-Ok ("Compute device: {0} ({1}; backend: $Backend) - shared RAM & thermal protection enabled" -f $gpuAny.Name, $gpuAny.GpuType)
+    if ($Profile -notin @('Std4B', 'Fast9B') -and $ramInfo.TotalMiB -le 16384) {
+        Write-Note "Integrated/CPU mode with <=16 GB RAM: Std4B is strongly recommended for smooth memory headroom."
     }
 }
-else    { Write-Note 'nvidia-smi did not return GPU stats. Continuing, but start-llm.ps1 needs it.' }
 
 if (@(Get-OwnServerProcesses).Count -gt 0) { throw 'The local LLM is ON. Stop it (Ctrl+C in its window) before running setup.' }
 Write-Ok "Install folder: $LlmRoot"
@@ -84,13 +119,14 @@ if (([IO.Path]::GetPathRoot($LlmRoot)).TrimEnd('\') -eq $LlmRoot -or $LlmRoot -e
 $profiles = @(if ($Profile -eq 'Both') { 'Fast9B', 'Deep27B' } else { $Profile })
 
 # ------------------------------------------------------------------ resolve binaries
-Write-Step "Resolving PrismML release '$ReleaseTag' on GitHub"
-if ($ReleaseTag -eq 'pinned') { $ReleaseTag = $PinnedReleaseTag }
+Write-Step "Resolving release ($ReleaseTag, $Backend) on GitHub"
+if ($UseUpstreamLlama -and $ReleaseTag -eq 'pinned') { $ReleaseTag = 'latest' }
+elseif ($ReleaseTag -eq 'pinned') { $ReleaseTag = $PinnedReleaseTag }
 $relUrl = if ($ReleaseTag -eq 'latest') { "$GitHubApi/latest" } else { "$GitHubApi/tags/$ReleaseTag" }
 $rel = Invoke-RestMethod -Uri $relUrl -UseBasicParsing -Headers @{
     'Accept' = 'application/vnd.github+json'; 'User-Agent' = 'c-llm-setup' }
 $tag = [string]$rel.tag_name
-if ($tag -notmatch '^prism-b\d+') { throw "Unexpected release tag '$tag'." }
+if ($tag -notmatch '^(prism-)?b\d+') { throw "Unexpected release tag '$tag'." }
 if ((Get-Prop $rel 'prerelease' $false) -eq $true) { Write-Note "$tag is marked pre-release." }
 
 function Resolve-Asset([string]$Rx, [string]$Override, [string]$Label) {
@@ -119,8 +155,8 @@ function Resolve-Asset([string]$Rx, [string]$Override, [string]$Label) {
     return @{ Name = [string]$a.name; Url = $url; Size = [long]$a.size; Sha256 = $sha }
 }
 $llamaAsset  = Resolve-Asset $LlamaAssetRx  $BinarySha256 'llama'
-$cudartAsset = Resolve-Asset $CudartAssetRx $CudartSha256 'cudart'
-Write-Ok "Release $tag -> $($llamaAsset.Name) + $($cudartAsset.Name)"
+$cudartAsset = if ($CudartAssetRx) { Resolve-Asset $CudartAssetRx $CudartSha256 'cudart' } else { $null }
+Write-Ok ("Release $tag -> " + $llamaAsset.Name + $(if ($cudartAsset) { " + $($cudartAsset.Name)" } else { " ($Backend)" }))
 
 $manifest = Read-JsonFile $ManifestFile
 if (-not $manifest) { $manifest = @{} }
@@ -161,10 +197,12 @@ foreach ($m in $modelJobs) { Write-Ok ("{0}  {1:N0} bytes  sha256 {2}" -f $m.Fil
 # ------------------------------------------------------------------ disk space
 $need = [long]0
 foreach ($m in $modelJobs) { if (-not (Test-Path -LiteralPath (Join-Path $ModelsDir $m.File))) { $need += $m.Size } }
-if ($needBinaries) { $need += 2 * ($llamaAsset.Size + $cudartAsset.Size) }
-$free = (Get-PSDrive -Name C).Free
-Write-Ok ("Needs about {0:N1} GB, C: has {1:N1} GB free" -f ($need / 1GB), ($free / 1GB))
-if ($free -lt ($need + 2GB)) { throw 'Not enough free space on C: (keeping a 2 GB reserve).' }
+if ($needBinaries) { $need += 2 * ($llamaAsset.Size + $(if ($cudartAsset) { $cudartAsset.Size } else { 0 })) }
+$drvRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ModelsDir))
+$drvName = if ($drvRoot -and $drvRoot -match '^([A-Za-z]):') { $Matches[1] } else { 'C' }
+$free = (Get-PSDrive -Name $drvName).Free
+Write-Ok ("Needs about {0:N1} GB, ${drvName}: has {1:N1} GB free (models: $ModelsDir)" -f ($need / 1GB), ($free / 1GB))
+if ($free -lt ($need + 2GB)) { throw "Not enough free space on ${drvName}: (keeping a 2 GB reserve)." }
 
 # ------------------------------------------------------------------ non-destructive guard
 # The suite owns a fixed set of names in this folder, and uninstall.ps1 deletes only those. If any of them
@@ -185,7 +223,7 @@ if (-not (Test-Path -LiteralPath $MarkerFile)) {
 if ($DryRun) {
     Write-Step 'DRY RUN: nothing was downloaded, created or changed.'
     if ($needBinaries) {
-        foreach ($a in @($llamaAsset, $cudartAsset)) { Write-Host ("  GET {0}`n      expect sha256 {1}" -f $a.Url, $a.Sha256) }
+        foreach ($a in (@($llamaAsset, $cudartAsset) | Where-Object { $_ })) { Write-Host ("  GET {0}`n      expect sha256 {1}" -f $a.Url, $a.Sha256) }
     } else { Write-Host "  Binaries $tag already installed; would skip." }
     foreach ($m in $modelJobs) { Write-Host ("  GET {0}`n      expect sha256 {1}" -f $m.Url, $m.Sha256) }
     Write-Host "  Would create $LlmRoot\{prism,models,secrets,downloads,logs} and an ACL-locked $KeyFile"
@@ -202,29 +240,32 @@ if (-not (Test-Path -LiteralPath $MarkerFile)) {
 }
 
 if ($needBinaries) {
-    Write-Step "Downloading PrismML $tag (CUDA 12.4)"
-    $llamaZip  = Join-Path $DownloadsDir $llamaAsset.Name
-    $cudartZip = Join-Path $DownloadsDir $cudartAsset.Name
-    Get-VerifiedFile $llamaAsset.Url  $llamaZip  $llamaAsset.Sha256  $llamaAsset.Size
-    Get-VerifiedFile $cudartAsset.Url $cudartZip $cudartAsset.Sha256 $cudartAsset.Size
+    Write-Step "Downloading $tag ($Backend)"
+    $llamaZip = Join-Path $DownloadsDir $llamaAsset.Name
+    Get-VerifiedFile $llamaAsset.Url $llamaZip $llamaAsset.Sha256 $llamaAsset.Size
 
     Write-Step 'Extracting (verified archives only)'
     $stage = Join-Path $LlmRoot 'prism.staging'
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-    Expand-ZipSafely $llamaZip  (Join-Path $stage 'bin')
-    Expand-ZipSafely $cudartZip (Join-Path $stage 'cudart')
+    Expand-ZipSafely $llamaZip (Join-Path $stage 'bin')
     $exe = @(Get-ChildItem -LiteralPath (Join-Path $stage 'bin') -Recurse -Filter 'llama-server.exe')
     if ($exe.Count -ne 1) { throw 'llama-server.exe not found (or found twice) in the release archive.' }
     $binDir = $exe[0].DirectoryName
-    Get-ChildItem -LiteralPath (Join-Path $stage 'cudart') -Recurse -Filter '*.dll' |
-        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $binDir -Force }
-    foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $binDir $dll))) { Write-Note "$dll not found next to llama-server.exe." }
+    if ($cudartAsset) {
+        $cudartZip = Join-Path $DownloadsDir $cudartAsset.Name
+        Get-VerifiedFile $cudartAsset.Url $cudartZip $cudartAsset.Sha256 $cudartAsset.Size
+        Expand-ZipSafely $cudartZip (Join-Path $stage 'cudart')
+        Get-ChildItem -LiteralPath (Join-Path $stage 'cudart') -Recurse -Filter '*.dll' |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $binDir -Force }
+        foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $binDir $dll))) { Write-Note "$dll not found next to llama-server.exe." }
+        }
+        Remove-Item -LiteralPath $cudartZip -Force
     }
     if (Test-Path -LiteralPath $PrismDir) { Remove-Item -LiteralPath $PrismDir -Recurse -Force }
     Move-Item -LiteralPath $binDir -Destination $PrismDir
     Remove-Item -LiteralPath $stage -Recurse -Force
-    Remove-Item -LiteralPath $llamaZip, $cudartZip -Force
+    Remove-Item -LiteralPath $llamaZip -Force
     # Binaries changed, so saved calibration is no longer trustworthy.
     if (Test-Path -LiteralPath $CalibFile) { Remove-Item -LiteralPath $CalibFile -Force }
     Write-Ok "Installed to $PrismDir"
@@ -279,8 +320,8 @@ $models = Get-Prop $manifest 'Models' @{}
 foreach ($m in $modelJobs) { $models[$m.File] = @{ Profile = $m.Profile; Sha256 = $m.Sha256; Size = $m.Size; Url = $m.Url } }
 $manifest = @{
     UpdatedUtc     = (Get-Date).ToUniversalTime().ToString('o')
-    Release        = @{ Tag = $tag; LlamaZip = $llamaAsset.Name; LlamaSha256 = $llamaAsset.Sha256
-                        CudartZip = $cudartAsset.Name; CudartSha256 = $cudartAsset.Sha256 }
+    Release        = @{ Tag = $tag; Backend = $Backend; LlamaZip = $llamaAsset.Name; LlamaSha256 = $llamaAsset.Sha256
+                        CudartZip = $(if ($cudartAsset) { $cudartAsset.Name } else { '' }); CudartSha256 = $(if ($cudartAsset) { $cudartAsset.Sha256 } else { '' }) }
     ServerVersion  = [string]$verLine
     SupportedFlags = $supported
     Models         = $models

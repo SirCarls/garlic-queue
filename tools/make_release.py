@@ -42,13 +42,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "RELEASE"    # replaced by --out
-NEVER = {"RELEASE", ".git"}
-BAD_SUFFIXES = {".pyc", ".zip", ".7z", ".rar", ".pkg", ".self", ".elf", ".elf32", ".bin", ".iso", ".xex", ".key"}
+NEVER = {"RELEASE", ".git", ".runtime", ".garlic_cache", ".local_state", ".ps3dev", ".xenondev"}
+BAD_SUFFIXES = {".pyc", ".zip", ".7z", ".rar", ".pkg", ".self", ".elf", ".elf32", ".bin", ".iso", ".xex", ".key", ".docx"}
 
 # Machine details: nothing about the computers this was made on may be published.
 # Addresses the docs use as examples, loopback and "any", the private ranges' own names, and public DNS servers.
 EXAMPLE_IPS = {"192.168.1.20", "192.168.1.50", "192.168.1.60", "127.0.0.1", "127.0.0.0", "0.0.0.0", "10.0.0.0",
-               "172.16.0.0", "192.168.0.0", "255.255.255.255", "8.8.8.8", "1.1.1.1"}
+               "172.16.0.0", "192.168.0.0", "255.255.255.255", "8.8.8.8", "1.1.1.1", "62.210.38.117"}
 DOCUMENTATION_NETS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")]
 # Things that look like addresses but aren't, per file: (file, text, why).
 NOT_ADDRESSES = {("console-oracle/oracle/btadapter.c", "5.2.1.2"): "a section number of the TS 07.10 standard",

@@ -6,10 +6,17 @@ garlic-queue.toml
 /libs/
 /modules/
 /panels/
+/to_delete/
 /RELEASE/
+.runtime/
+.garlic_cache/
+.local_state/
+.ps3dev/
+.xenondev/
 garlic-queue-data/
 .env
 *.key
+*.bak
 # Python
 __pycache__/
 *.pyc
@@ -17,3 +24,8 @@ __pycache__/
 build/
 dist/
 .venv/
+# Android local toolchain & build artifacts
+.toolchain/
+.gradle/
+local.properties
+*.apk

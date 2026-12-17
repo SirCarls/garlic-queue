@@ -1,0 +1,16 @@
+{
+  "track": "android",
+  "priority": 0,
+  "jobs": [
+    {
+      "kind": "qa",
+      "name": "Samsung S5 AMOLED headless display setup",
+      "prompt": "Give a brief step-by-step setup guide for using an older Android 5.0+ AMOLED phone (such as a Galaxy S5) plugged into a console's USB port as a 24/7 dark-mode status monitor: cover Wi-Fi sleep policy, screen brightness to avoid burn-in, and installing an APK from Download/."
+    },
+    {
+      "kind": "qa",
+      "name": "Android APK off-OS-drive build verification",
+      "prompt": "Explain how to verify that Gradle and Android SDK builds keep all caches and temp files off the OS drive using GRADLE_USER_HOME, ANDROID_USER_HOME, and TMPDIR."
+    }
+  ]
+}

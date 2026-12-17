@@ -1,0 +1,20 @@
+# garlic-queue target registry (single-table console & ABI defaults)
+# Columns:
+#   target           Canonical short name used in jobs and CLI (--target)
+#   display_name     Human-readable console name
+#   arch             CPU architecture identifier
+#   endian           Byte order (little or big)
+#   tool_profile     Default MCP tool_profile filter (keeps small-model context tight)
+#   binary_format    Executable/module container format
+#   oracle_flag      Default console-oracle CLI flag (or none)
+#   oracle_console   Hardware oracle key in settings.toml (x360, ps3, ps4, ps2, pc_x86, or none)
+#   cr0_width        Condition register / integer comparison width in bits
+#   carry_mode       Carry flag model
+#   fallback_warning Warning stamped on Handover Cards when target oracle is unavailable or substituted
+target	display_name	arch	endian	tool_profile	binary_format	oracle_flag	oracle_console	cr0_width	carry_mode	fallback_warning
+xbox	Original Xbox	x86_32_p3	little	xbox	xbe	none	none	32	x86_eflags	No hardware Original Xbox oracle yet; host PC x87 trig/denormal behavior can drift from Pentium III.
+x360	Xbox 360	ppc32_xenon	big	x360	xex	--on x360	x360	32	ppc32_ca	PS3 runs 64-bit CR0/carry; verify 32-bit CR0 and carry ops on real Xbox 360 (--on x360).
+ps3	PlayStation 3	ppc64_cell_ppu	big	ps3	elf_self_prx	--on ps3	ps3	64	ppc64_ca	Cell PPU uses 64-bit CR0/carry; SPU single-precision floats flush denormals to zero, treat exp 0xFF as finite (±Smax), and round toward zero.
+ps2	PlayStation 2	mips_r5900	little	ps2	elf_irx	none	ps2	32	mips_ee	Physical PS2 (FreeMCBoot mass0:/GARLIC_PS2/) required for R5900/VU0-VU1 ±FLT_MAX clamp & IOP .IRX checks; never substitute PS3/X360/PC.
+ps4	PlayStation 4	x86_64_jaguar	little	ps4	elf_fpkg	none	ps4	64	x86_64_rflags	PS4 runs one foreground app (Orbis OS); yield :8082 helper when :8080 Garlic-LLM (stock or GRLCCST01 fork) is busy, and never substitute for x360/ps3/ps2.
+pc_x86	Host PC x86-64	x86_64_host	little	pc_x86	elf_pe	--on pc	pc_x86	64	x86_64_rflags	Host x86-64 (x87/SSE/AVX2) never substitutes for x360 32-bit PPC, ps3 64-bit PPU/SPU, or ps2 MIPS R5900.

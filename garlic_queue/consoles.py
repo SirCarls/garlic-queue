@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import console_use, logs
+from . import console_use, killswitch, logs
 
 CLIENT = Path("tools") / "oracle_client.py"
 BUILDER_CONFIG = "builder_config.json"
@@ -57,6 +57,8 @@ def mode_note(which, op_name):
     return (f"PS3 not authoritative for {' and '.join(parts)} of {op_name}: the PS3 runs in 64-bit mode, while Xbox "
             "360 games use 32-bit-mode CR0 and carry (from the low 32 bits). Check those on the Xbox 360 "
             "(--on x360); the other results are the same.")
+
+
 _PRIVATE = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
 # How long each kind of request may take, in seconds.
 TIMEOUTS = {"selftest": 180, "exec": 60, "record": 900, "compare": 900, "compare-all": 1800, "sweep": 3600,
@@ -74,8 +76,112 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 
 def oracle_folder(settings):
     """The oracle's folder if it is set and really is one, else None."""
-    folder = settings.oracle_path
+    if settings is None:
+        return None
+    folder = getattr(settings, "oracle_path", None)
     return folder if folder and (folder / CLIENT).is_file() else None
+
+
+WORK_MARKS = (".ps3dev", ".runtime", ".xenondev")
+WORK_NAME = "console-work"          # the shared console-work tree (also holds ps4/ from the PS4 builder)
+WORK_LEAF = "console-oracle"        # this shared PS3/Xbox 360 builder's subfolder, next to ps4/
+# Files XeLL Reloaded starts before xenon.elf; the first two rewrite the console's flash memory.
+XELL_FIRST = ("updflash.bin", "updxell.bin", "kboot.conf", "xenon.z", "vmlinux")
+
+
+def usb_sticks(settings=None) -> list[tuple[str, str]]:
+    """[(folder, about)] of mounted FAT32 USB sticks that pass the read-only safety checks."""
+    folder = oracle_folder(settings)
+    if folder is None:
+        return []
+    safety_py = folder / "x360_usb_safety.py"
+    if not safety_py.is_file():
+        return []
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("x360_usb_safety_ro", safety_py)
+    if spec is None or spec.loader is None:
+        return []
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.list_usb_sticks() if hasattr(mod, "list_usb_sticks") else []
+
+
+def _simple(path):
+    """True when make and the console SDKs can work in this folder (no spaces or special characters)."""
+    return bool(re.fullmatch(r"[A-Za-z0-9/._+@-]+", str(path)))
+
+
+def _space_free_mirror():
+    """The single, predictable space-free work tree used when the app's own folder can't be built in
+    (for example when its path has a space). Always the same place, never scattered."""
+    base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+    return Path(base).resolve() / "garlic-queue" / WORK_NAME / WORK_LEAF
+
+
+def _legacy_work_dirs(settings):
+    """The old default locations. Reused only when one already holds a toolchain, so upgrading an existing
+    setup never re-downloads the console SDKs."""
+    out = []
+    try:
+        out.append(Path(settings.data_path).resolve() / WORK_NAME)
+    except (OSError, RuntimeError, TypeError):
+        pass
+    try:
+        base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+        out.append(Path(base).resolve() / "garlic-queue" / WORK_NAME)
+    except (OSError, RuntimeError):
+        pass
+    return out
+
+
+def work_folder(settings):
+    """Where console builds keep everything they make or download: toolchains, generated sources, the packages
+    and the saved console settings. The suite's own console-oracle folder is only read, so garlic-queue can sit
+    anywhere (a path with spaces, a read-only place) and a fresh copy needs no outside folder.
+
+    The default is the app's OWN folder — APP/console-work/console-oracle, right next to the PS4 builder's
+    APP/console-work/ps4 — so everything a build makes lives in one tree in the folder the app runs from. Only
+    when that path can't be built in (a space in it, which the PS3/Xbox 360 SDK can't handle) does it fall back
+    to one fixed space-free mirror. Order: oracle_work_dir; the oracle folder itself when already used for builds;
+    an already-populated legacy work dir (so nothing re-downloads); APP/console-work/console-oracle; the mirror.
+    None when there is no oracle at all."""
+    code = oracle_folder(settings)
+    if code is None:
+        return None
+    chosen = getattr(settings, "oracle_work_dir", "")
+    if chosen:
+        return Path(settings.resolved(chosen)).expanduser()
+    code = code.resolve()
+    if _simple(code) and any((code / mark).exists() for mark in WORK_MARKS):
+        return code
+    # Reuse an already-populated legacy work dir so an existing toolchain isn't downloaded again.
+    for legacy in _legacy_work_dirs(settings):
+        if _simple(legacy) and any((legacy / mark).exists() for mark in WORK_MARKS):
+            return legacy
+    # Default: the app's own folder (one tree next to ps4/), when its path is toolchain-safe.
+    picks = []
+    try:
+        from . import config
+        app = config.app_home()
+        if app:
+            picks.append(Path(app).resolve() / WORK_NAME / WORK_LEAF)
+    except Exception:  # noqa: BLE001
+        pass
+    picks.append(_space_free_mirror())
+    for pick in picks:
+        if _simple(pick):
+            return pick
+    return picks[-1]
+
+
+def config_folder(settings):
+    """The folder holding the saved console settings (builder_config.json): the work folder, or the oracle folder
+    when an older setup saved them there and the work folder has none yet."""
+    code, work = oracle_folder(settings), work_folder(settings)
+    if work is not None and not (work / BUILDER_CONFIG).is_file() and code is not None \
+            and (code / BUILDER_CONFIG).is_file():
+        return code
+    return work if work is not None else code
 
 
 def oracle_problem(settings):
@@ -89,7 +195,7 @@ def oracle_problem(settings):
 
 
 def _builder_config(settings):
-    folder = oracle_folder(settings)
+    folder = config_folder(settings)
     try:
         with open(folder / BUILDER_CONFIG, encoding="utf-8") as f:
             data = json.load(f)
@@ -109,6 +215,119 @@ def private_url(url):
             or parts.query or parts.username:
         return None
     return f"http://{parts.netloc}"
+
+
+def all_consoles(settings, environ=None):
+    """Unlimited map of all configured consoles: legacy `ps3`/`x360` plus any `[consoles.<id>]` tables."""
+    environ = os.environ if environ is None else environ
+    saved = _builder_config(settings) if oracle_folder(settings) else {}
+    out = {}
+    for cid, entry in consoles(settings, environ).items():
+        merged = dict(entry)
+        merged.setdefault("id", cid)
+        merged.setdefault("type", cid)
+        merged.setdefault("label", entry.get("name", cid))
+        merged.setdefault("enabled", True)
+        out[cid] = merged
+    extra = getattr(settings, "consoles", None) or {}
+    if isinstance(extra, dict):
+        for cid, tbl in extra.items():
+            if not isinstance(tbl, dict):
+                continue
+            ctype = str(tbl.get("type") or cid).strip().lower()
+            addr = str(tbl.get("url") or "").strip()
+            key_env = str(tbl.get("api_key_env") or f"GARLIC_CONSOLE_{re.sub(r'[^A-Za-z0-9]', '_', str(cid)).upper()}_KEY")
+            key_file = str(tbl.get("api_key_file") or "").strip()
+            has_key = bool(environ.get(key_env)) or (bool(key_file) and Path(settings.resolved(key_file)).is_file())
+            out[str(cid)] = {
+                "id": str(cid),
+                "which": ctype,
+                "type": ctype,
+                "name": str(tbl.get("label") or NAMES.get(ctype, str(cid))),
+                "label": str(tbl.get("label") or str(cid)),
+                "address": addr,
+                "url": private_url(addr) if addr else None,
+                "key_from": key_env if environ.get(key_env) else (key_file if has_key else None),
+                "api_key_env": key_env,
+                "api_key_file": key_file,
+                "enabled": bool(tbl.get("enabled", True)),
+                "ftp_user": str(tbl.get("ftp_user") or "anonymous"),
+                "deploy_path": str(tbl.get("deploy_path") or ""),
+                "usb_path": str(tbl.get("usb_path") or ""),
+            }
+    return out
+
+
+def detect_conflicts(settings, environ=None):
+    """Detect IP:port, ID, or slot collisions across unlimited configured console oracles (zero silent overwrites)."""
+    items = all_consoles(settings, environ)
+    by_endpoint = {}
+    conflicts = []
+    for cid, info in items.items():
+        if not info.get("enabled", True):
+            continue
+        url = info.get("url")
+        if url:
+            ep = url.rstrip("/").lower()
+            if ep in by_endpoint:
+                other = by_endpoint[ep]
+                conflicts.append(
+                    f"Console conflict: '{cid}' and '{other}' both point to {ep}; give each console its own IP or port."
+                )
+            else:
+                by_endpoint[ep] = cid
+    return conflicts
+
+
+def _acquire_console_lock(settings, console_id, url=None):
+    """Non-overlapping cross-process lock per console ID and endpoint (prevents two jobs colliding on 1 console)."""
+    import hashlib as _hs
+    slots_root = Path(settings.resolved(getattr(settings, "slots_dir", "")) or (Path(settings.data_path) / "slots"))
+    slots_root.mkdir(parents=True, exist_ok=True)
+    safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(console_id or "oracle"))
+    lock_names = [f"console-{safe_cid}.lock"]
+    if url:
+        ep_hash = _hs.sha256(str(url).rstrip("/").lower().encode("utf-8")).hexdigest()[:12]
+        lock_names.append(f"console-ep-{ep_hash}.lock")
+    handles = []
+    try:
+        for name in lock_names:
+            h = open(slots_root / name, "a+b")
+            handles.append(h)
+            if os.name == "nt":
+                import msvcrt
+                h.seek(0)
+                msvcrt.locking(h.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(h.fileno(), fcntl.LOCK_EX)
+        return handles
+    except BaseException:
+        for h in handles:
+            try:
+                h.close()
+            except OSError:
+                pass
+        raise
+
+
+def _release_console_lock(handles):
+    for h in handles or ():
+        try:
+            if os.name == "nt":
+                import msvcrt
+                h.seek(0)
+                msvcrt.locking(h.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(h.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                h.close()
+            except OSError:
+                pass
 
 
 def consoles(settings, environ=None):
@@ -171,7 +390,7 @@ def probe(console, key="", opener=None, timeout=3):
             status = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         why = "the key is wrong" if e.code in (401, 403) else ("too many wrong keys, wait a bit" if e.code == 429
-                                                              else f"HTTP {e.code}")
+                                                               else f"HTTP {e.code}")
         return f"{label}: online at {console['url']}, but {why}"
     except Exception:  # noqa: BLE001
         return f"{label}: online at {console['url']}; status not readable"
@@ -184,9 +403,9 @@ def probe(console, key="", opener=None, timeout=3):
 # window shows the same thing whether or not the builder is loaded (on Windows and macOS it never is).
 #   online     answered with the right key and runs this oracle's instruction table
 #   rebuild    answered, but runs an older program: build and install again
-#   wrong-key  answered, refused the key        locked   refused too many wrong keys, waits a while
-#   no-key     answered, but no key is known    offline  didn't answer
-#   unset      no address yet                   unused   not ticked on the Consoles tab
+#   wrong-key  answered, refused the key     locked  refused too many wrong keys, waits a while
+#   no-key     answered, but no key is known offline didn't answer
+#   unset      no address yet                unused  not ticked on the Consoles tab
 #   busy       didn't answer in time, but its oracle port takes connections: working for another program
 #   app-closed the oracle port is shut, the console's own page (webMAN MOD) answers: on, oracle app not open
 _TABLE_MODULES = {}
@@ -210,8 +429,8 @@ def ops_table(settings):
             spec = importlib.util.spec_from_file_location(name, path)
             module = importlib.util.module_from_spec(spec)
             writing = sys.dont_write_bytecode
-            sys.dont_write_bytecode = True       # leave no cache files in the oracle's folder
-            sys.modules[name] = module           # its dataclasses look themselves up there while loading
+            sys.dont_write_bytecode = True  # leave no cache files in the oracle's folder
+            sys.modules[name] = module  # its dataclasses look themselves up there while loading
             try:
                 spec.loader.exec_module(module)
             except BaseException:
@@ -219,7 +438,7 @@ def ops_table(settings):
                 raise
             finally:
                 sys.dont_write_bytecode = writing
-            module.table("ps3")                  # the calls garlic-queue relies on must be there
+            module.table("ps3")  # the calls garlic-queue relies on must be there
             module.table_hash(module.table("ps3"))
             _TABLE_MODULES[stamp] = module
         except Exception:  # noqa: BLE001 - an oracle copy this version doesn't know
@@ -255,13 +474,12 @@ def _port_open(host, port, timeout=1.5):
         return False
 
 
-def why_silent(host, port, port_open=None):
+def why_silent(host, port, port_open=None, check_webman=True):
     """Why a console with an address didn't answer its status check in time, from at most two plain connection
     tries (nothing is sent, so no key goes anywhere): "busy" when its oracle port still takes connections (the
     oracle serves one program at a time, e.g. a math feed, so it's on and fine), "app-closed" when that port is
-    shut but the console's own web page answers (webMAN MOD on port 80: the console is on, the oracle app isn't
-    open), else "offline". Owner 12-08: "the app still isn't showing when the ps3 ... is connected": a busy PS3
-    used to show as offline. A loopback address (a USB-link bridge on this PC) is always "offline": the bridge
+    shut but the PS3's own web page answers (webMAN MOD on port 80: the console is on, the oracle app isn't
+    open), else "offline". A loopback address (a USB-link bridge on this PC) is always "offline": the bridge
     answering says nothing about the console behind it."""
     port_open = port_open or _port_open
     try:
@@ -272,19 +490,31 @@ def why_silent(host, port, port_open=None):
         return "offline"
     if port_open(str(address), port):
         return "busy"
-    if port != 80 and port_open(str(address), 80):
+    if check_webman and port != 80 and port_open(str(address), 80):
         return "app-closed"
     return "offline"
 
 
 def console_status(settings, which, environ=None, opener=None, timeout=2, port_open=None):
     """{"state": one of the words above, "model": the board it reports when online}. Sends the key only to a
-    private-network address, with no proxy and no redirects."""
-    found = consoles(settings, environ).get(which)
-    if not found or not found["url"]:
+    private-network address, with no proxy and no redirects. Supports both legacy `ps3`/`x360` and `[consoles.<id>]`."""
+    all_found = all_consoles(settings, environ)
+    found = all_found.get(which)
+    if not found or not found.get("enabled", True):
+        return {"state": "unused"} if found and not found.get("enabled", True) else {"state": "unset"}
+    if not found["url"]:
         return {"state": "unset"}
     opener = opener or _OPENER.open
-    key = _keys(settings, environ).get(which, "")
+    ctype = found.get("type", which)
+    keys_map = _keys(settings, environ)
+    key = keys_map.get(which) or keys_map.get(ctype) or ""
+    if not key and found.get("api_key_env"):
+        key = (os.environ if environ is None else environ).get(found["api_key_env"], "")
+    if not key and found.get("api_key_file"):
+        try:
+            key = Path(settings.resolved(found["api_key_file"])).read_text(encoding="utf-8-sig").splitlines()[0].strip()
+        except (OSError, IndexError):
+            key = ""
     try:
         if not key:
             with opener(urllib.request.Request(found["url"] + "/", method="GET"), timeout=timeout) as r:
@@ -297,10 +527,11 @@ def console_status(settings, which, environ=None, opener=None, timeout=2, port_o
         return {"state": {401: "wrong-key", 403: "wrong-key", 429: "locked"}.get(e.code, f"http-{e.code}")}
     except Exception:  # noqa: BLE001 - any other failure means "not answering right now": say why if we can
         parts = urllib.parse.urlsplit(found["url"])
-        return {"state": why_silent(parts.hostname or "", parts.port or 80, port_open=port_open)}
+        return {"state": why_silent(parts.hostname or "", parts.port or 80, port_open=port_open,
+                                    check_webman=(ctype == "ps3"))}
     if not isinstance(status, dict):
         return {"state": "offline"}
-    want = table_hash(settings, which)
+    want = table_hash(settings, ctype)
     got = (status.get("oracle") or {}).get("hash") if isinstance(status.get("oracle"), dict) else None
     return {"state": "online" if want is None or got == want else "rebuild",
             "model": str(status.get("model") or status.get("board") or "")[:60]}
@@ -343,7 +574,7 @@ def client_command(settings, command, args=(), on=None, environ=None):
     if command not in ("rust", "c", "verify") and not any(a in ("--ps3", "--x360") for a in args):
         if on in (None, "", "auto"):
             on = "both" if command in ("selftest", "compare", "compare-all") else \
-                ("x360" if "x360" in found else "ps3")
+                 ("x360" if "x360" in found else "ps3")
         wanted = ["ps3", "x360"] if on == "both" else [on]
         missing = [w for w in wanted if w not in found or not found[w]["url"]]
         if command in ("compare", "compare-all") and missing:
@@ -362,27 +593,34 @@ def client_command(settings, command, args=(), on=None, environ=None):
 
 
 def run_client(settings, command, args=(), on=None, timeout=None, environ=None):
-    """Runs the oracle's client and returns (exit code, output). Output has any key wiped out."""
+    """Runs the oracle's client and returns (exit code, output). Enforces Killswitch & per-console locks."""
+    killswitch.assert_active(settings, f"run console oracle {command}")
     argv, env = client_command(settings, command, args, on, environ)
     keys = [k for k in _keys(settings, env).values() if k]
     for key in keys:
         logs.add_secret(key)
     log = logs.get("oracle")
-    log.info(f"oracle client: {' '.join(argv[3:])}")       # the console addresses and options; keys are in env
+    log.info(f"oracle client: {' '.join(argv[3:])}")  # the console addresses and options; keys are in env
+    found = consoles(settings, env)
+    target_key = on or ("x360" if "--x360" in argv else ("ps3" if "--ps3" in argv else "oracle"))
+    target_url = (found.get(target_key) or {}).get("url")
+    locks = _acquire_console_lock(settings, target_key, target_url)
     started = time.monotonic()
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=str(oracle_folder(settings)),
-                              timeout=timeout or TIMEOUTS.get(command, 600))
-    except subprocess.TimeoutExpired:
-        log.warning(f"oracle client {command}: stopped after {timeout or TIMEOUTS.get(command, 600)} s")
-        console_use.record(settings.data_path, command, argv[4:], ok=False)
-        return 124, f"the oracle's {command} took longer than {timeout or TIMEOUTS.get(command, 600)} s and was stopped"
-    # The use counts (console_use.json in the data folder): numbers and dates only, never an address or key.
-    console_use.record(settings.data_path, command, argv[4:], ok=done.returncode == 0, table=ops_table(settings))
-    output = _scrub((done.stdout + done.stderr).strip(), keys)
-    log.info(f"oracle client {command}: exit code {done.returncode}, {time.monotonic() - started:.1f} s")
-    (log.warning if done.returncode else log.debug)(f"oracle client {command} output:\n{output[-8000:]}")
-    return done.returncode, output
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=str(oracle_folder(settings)),
+                                  timeout=timeout or TIMEOUTS.get(command, 600))
+        except subprocess.TimeoutExpired:
+            log.warning(f"oracle client {command}: stopped after {timeout or TIMEOUTS.get(command, 600)} s")
+            console_use.record(settings.data_path, command, argv[4:], ok=False)
+            return 124, f"the oracle's {command} took longer than {timeout or TIMEOUTS.get(command, 600)} s and was stopped"
+        console_use.record(settings.data_path, command, argv[4:], ok=done.returncode == 0, table=ops_table(settings))
+        output = _scrub((done.stdout + done.stderr).strip(), keys)
+        log.info(f"oracle client {command}: exit code {done.returncode}, {time.monotonic() - started:.1f} s")
+        (log.warning if done.returncode else log.debug)(f"oracle client {command} output:\n{output[-8000:]}")
+        return done.returncode, output
+    finally:
+        _release_console_lock(locks)
 
 
 # --------------------------------------------------------------------------- building and installing, in-window
@@ -391,8 +629,8 @@ def run_client(settings, command, args=(), on=None, timeout=None, environ=None):
 # the 360 program to a USB stick. garlic-queue's Consoles tab drives it directly, so no second window or web page is
 # needed. It runs on Linux (or WSL 2), like the oracle's tools.
 CORE = "ps3_oracle_core.py"
-SIMPLE_PATH = re.compile(r"[A-Za-z0-9/._+@-]+")    # what make and the console SDKs can handle (launch_common.sh)
-SETTING_KEYS = ("ps3_ip", "port", "ftp_user", "ftp_pass", "x360_ip", "x360_port", "x360_usb", "use_ps3", "use_360")
+SIMPLE_PATH = re.compile(r"[A-Za-z0-9/._+@-]+")  # what make and the console SDKs can handle (launch_common.sh)
+SETTING_KEYS = ("ps3_ip", "port", "ftp_user", "ftp_pass", "x360_ip", "x360_port", "x360_usb", "use_ps3", "use_360", "x360_is_e")
 SECRET_KEYS = ("api_key", "x360_key", "ftp_pass")
 _BUILDERS = {}
 
@@ -408,9 +646,16 @@ def builder_problem(settings):
     folder = oracle_folder(settings)
     if not (folder / CORE).is_file():
         return f"the oracle folder has no {CORE}: get a complete copy of the oracle"
-    if not SIMPLE_PATH.fullmatch(str(folder.resolve())):
-        return (f"the console tools can't build in a folder whose path has spaces or special characters ({folder}). "
-                "Move the garlic-queue folder somewhere simple, such as ~/garlic-queue, and open it from there")
+    work = work_folder(settings)
+    if not SIMPLE_PATH.fullmatch(str(work)):
+        return (f"the console tools can't build in a folder whose path has spaces or special characters ({work}). "
+                "Set oracle_work_dir in your settings to a simple folder, such as ~/garlic-queue-console-work")
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return f"the build folder can't be made ({work}): {e}. Set oracle_work_dir in your settings to a folder you own"
+    if not os.access(work, os.W_OK):
+        return f"the build folder can't be written to ({work}). Set oracle_work_dir in your settings to a folder you own"
     return None
 
 
@@ -420,23 +665,47 @@ def builder(settings):
     if problem:
         raise ValueError(problem)
     folder = oracle_folder(settings).resolve()
-    if str(folder) not in _BUILDERS:
+    work = work_folder(settings).resolve()
+    cache_key = f"{folder}|{work}"
+    if cache_key not in _BUILDERS:
         import importlib.util
         spec = importlib.util.spec_from_file_location(f"oracle_core_{len(_BUILDERS)}", folder / CORE)
         module = importlib.util.module_from_spec(spec)
         writing = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True           # leave no cache files in the oracle's folder
+        sys.dont_write_bytecode = True  # leave no cache files in the oracle's folder
+        added = str(folder) not in sys.path
+        if added:
+            sys.path.insert(0, str(folder))
+        before = os.environ.get("GARLIC_CONSOLE_WORK_DIR")
+        os.environ["GARLIC_CONSOLE_WORK_DIR"] = str(work)  # read once, as the engine loads
+        if work != folder and not (work / BUILDER_CONFIG).is_file() and (folder / BUILDER_CONFIG).is_file():
+            try:  # an older setup's saved console settings come along (the file stays private)
+                data = (folder / BUILDER_CONFIG).read_bytes()
+                fd = os.open(work / BUILDER_CONFIG, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    out.write(data)
+            except OSError:
+                pass
         try:
             spec.loader.exec_module(module)
         finally:
+            if before is None:
+                os.environ.pop("GARLIC_CONSOLE_WORK_DIR", None)
+            else:
+                os.environ["GARLIC_CONSOLE_WORK_DIR"] = before
+            if added:
+                try:
+                    sys.path.remove(str(folder))
+                except ValueError:
+                    pass
             sys.dont_write_bytecode = writing
-        _BUILDERS[str(folder)] = module.BuilderBackend()
-    return _BUILDERS[str(folder)]
+        _BUILDERS[cache_key] = module.BuilderBackend()
+    return _BUILDERS[cache_key]
 
 
 def builder_saved(settings):
     """True once the oracle's settings were saved (by its builder or this window)."""
-    folder = oracle_folder(settings)
+    folder = config_folder(settings)
     return bool(folder and (folder / BUILDER_CONFIG).is_file())
 
 
@@ -450,7 +719,7 @@ def secrets_in(cfg):
 
 
 def runtime_ready(settings):
-    env = oracle_folder(settings) / ".runtime" / "env" / "bin"
+    env = work_folder(settings) / ".runtime" / "env" / "bin"
     return (env / "make").is_file() and (env / "python").is_file()
 
 
@@ -459,11 +728,13 @@ def prepare_runtime(settings, log):
     made by the oracle's own launch_common.sh, which first checks the folder (no spaces, a Linux drive, free
     space, not root). `log(line)` gets each line. Returns True when it is ready."""
     folder = oracle_folder(settings)
+    work = work_folder(settings)
     if runtime_ready(settings):
         return True
-    script = 'DIR="$1"; . "$DIR/launch_common.sh"; preflight; setup_runtime 0'
+    work.mkdir(parents=True, exist_ok=True)
+    script = 'DIR="$1"; . "$2/launch_common.sh"; preflight; setup_runtime 0'
     log("Setting up the oracle's portable tools in its .runtime folder (first time only, a few minutes)...")
-    proc = subprocess.Popen(["bash", "-c", script, "launch_common.sh", str(folder)], cwd=str(folder),
+    proc = subprocess.Popen(["bash", "-c", script, "launch_common.sh", str(work), str(folder)], cwd=str(work),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     for line in proc.stdout:
         log(line.rstrip())
@@ -471,3 +742,30 @@ def prepare_runtime(settings, log):
     ok = proc.returncode == 0 and runtime_ready(settings)
     log("[OK] portable tools ready." if ok else "[FAIL] the portable tools couldn't be set up (see above).")
     return ok
+
+
+def preflight_x360_usb(usb_path, *, mod_state="stock_retail", board="auto"):
+    """Fail-closed preflight check for Xbox 360 USB stick before any build/write."""
+    try:
+        from .builtin_modules import hv_exploit_guard_mod as _hvg
+        res = _hvg.call(
+            "x360_iptvhaxx_guard",
+            {
+                "mod_state": mod_state,
+                "dashboard": "17559",
+                "board": board,
+                "usb_count": 1,
+                "blitz_library_deleted": True,
+                "rock_band_dlc_disconnected": True,
+                "usb_dir": str(usb_path),
+            },
+        )
+        if not res.get("ok"):
+            reasons = "; ".join(f["message"] for f in res.get("findings", []) if f.get("severity") == "BLOCK")
+            raise ValueError(reasons or "Xbox 360 USB preflight blocked")
+        return res
+    except ImportError:
+        p = Path(str(usb_path)).expanduser()
+        if not p.is_dir():
+            raise ValueError(f"USB stick folder not found: {p}")
+        return {"ok": True, "resolved_path": str(p.resolve())}

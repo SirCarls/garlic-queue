@@ -356,7 +356,18 @@ class WindowTests(Folder):
         except Exception as e:  # noqa: BLE001 - no display here
             self.skipTest(f"no display: {e}")
         root.withdraw()
-        self.addCleanup(root.destroy)
+        widgets = []
+
+        def _cleanup_tk():
+            widgets.clear()
+            try:
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            import gc
+            gc.collect()
+
+        self.addCleanup(_cleanup_tk)
         from tkinter import ttk
         from garlic_queue.gui import THEMES
         self.write(FULL)
@@ -365,6 +376,7 @@ class WindowTests(Folder):
         s = config.Settings(status_files=[str(self.status)])
         nb = ttk.Notebook(root)
         tab = st.build(nb, lambda: s, colors, state_of=lambda key: ("ok", "ready"))
+        widgets.extend([nb, tab])
         nb.add(tab, text="Schedules")
         for _ in range(20):
             root.update()
@@ -389,6 +401,8 @@ class WindowTests(Folder):
         self.assertTrue(any("Servers: Model: ready" in x for x in texts))
         self.assertIn("Test build now", texts)
         self.assertTrue(any("no test_file" in x for x in texts))       # off, and the panel says why
+        texts.clear()
+        del nb, tab
 
 
 if __name__ == "__main__":

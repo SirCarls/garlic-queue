@@ -1,32 +1,44 @@
-# Bad Update downloads go here (Xbox 360 only)
+# Bad Update & ABadAvatar downloads go here (Xbox 360 only, dashboard 17559)
 
-The builder's **Make the Bad Update stick** button does the README's "Bad Update, step 2" on any system (Linux too;
-BadBuilder, which does the same, is a Windows program). Nothing here is included with this project: you download
-each file yourself, once, from its own page, and put it in this folder **as downloaded** (a `.zip` or `.tar.gz`; an
-unzipped folder works too). Download only from these pages.
+You have two easy ways to build the FAT32 USB stick on **Windows, Linux, or macOS**:
 
-0. **Only if the 360 isn't on dashboard 17559 yet** (Settings > System > Console Settings > System Info; Bad
-   Update needs exactly 17559, the last one Microsoft made): Microsoft's own USB update,
-   https://www.xbox.com/system-update-usb (the zip with the `$SystemUpdate` folder). The 360 installs it when the
-   stick goes in; it can also update itself over Xbox Live instead.
-1. **Bad Update:** https://github.com/grimdoomer/Xbox360BadUpdate/releases (newest release).
-2. **XeUnshackle:** https://github.com/Byrom90/XeUnshackle/releases (newest release).
-3. **Rock Band Blitz demo:** https://archive.org/download/rbblitz-trial
-4. **XeLL Launch:** https://github.com/alex-free/xell-reloaded/releases (newest).
-5. **Only if your 360 isn't a 360 E:** the older XeLL,
-   https://github.com/Free60Project/Xell-reloaded/releases/download/v0.993/XeLL_Reloaded-2stages-v0.993.tar.gz
-   (if your browser unpacks the `.gz`, the `.tar` is fine too). On a 360 E, tick "360 E" in the builder instead.
+* **Option A — All-in-one GUI/CLI (`badavatar_unshackled_builder.py`):**
+  Inside `console-oracle/`, run:
+  ```bash
+  python3 badavatar_unshackled_builder.py --gui
+  ```
+  It automatically downloads and SHA-256 verifies **ABadAvatar** + **XeUnshackle** + **XeLL Launch / XeLL Reloaded** + **Read-Only NAND Dumper**, stages `xenon.elf`, sets `launch.ini` under `[QuickLaunchButtons]`, and includes a read-only USB pre-flight verifier (`--verify`).
+* **Option B — Consoles tab button (`Make the Bad Update stick`):**
+  Put your own downloaded `.zip` / `.tar.gz` (or unpacked folders) inside this `x360/badupdate/` folder, format your USB stick as **FAT32 on the Xbox 360**, then press **Make the Bad Update stick** in the **Consoles** tab.
 
-Then, in the builder:
+---
 
-1. Format the USB stick **on the 360** (Settings > System > Storage, pick the stick, Y, Format). The builder never
-   formats anything; it refuses a stick that isn't FAT32.
-2. Plug the stick into this PC and set the 360's **USB stick folder** to it.
-3. Press **Make the Bad Update stick**. It copies Bad Update's Rock Band Blitz files, XeUnshackle, the demo and XeLL
-   Launch (into `Apps/XeLL Launch/`), swaps in the older XeLL on a non-E 360, and, when XeUnshackle's `launch.ini`
-   is on the stick, makes XeLL Launch its default launch so XeLL starts by itself after Bad Update. It lists what it
-   found and what is missing. Nothing on the stick is deleted.
-4. Press **Copy to USB stick** (the oracle, `xenon.elf`), then follow the README: Bad Update, step 3.
+## Verified Upstream Links
 
-Bad Update changes nothing permanently, and that is also its catch: **run it again every time the 360 is turned
-on.**
+0. **System Update 17559** *(only if Settings > System > Console Settings > System Info is below `2.0.17559.0`)*:
+   * `https://www.xbox.com/system-update-usb` (`$SystemUpdate` folder)
+1. **Exploit (pick ONE — ABadAvatar is recommended):**
+   * **ABadAvatar v1.3-beta (recommended — boots from dashboard, no game demo needed):**
+     `https://github.com/bibarub/Xbox360BadUpdate/releases/tag/avatar-v1.3-beta`
+     (Upstream: `https://github.com/shutterbug2000/ABadAvatar/releases`)
+   * **Classic Bad Update (Rock Band Blitz):**
+     `https://github.com/grimdoomer/Xbox360BadUpdate/releases` + Rock Band Blitz trial (`https://archive.org/download/rbblitz-trial`)
+2. **XeUnshackle v1.03 (`Byrom90`):**
+   * `https://github.com/Byrom90/XeUnshackle/releases`
+   * Verified SHA-256 (`XeUnshackle-BETA-v1_03.zip`): `dfc8cbc8ed2ddb6d2f453a52ade2079d5f0d804bbd9a4635de00bcbd236f792c`
+3. **XeLL Launch + XeLL Reloaded v0.993:**
+   * **XeLL Launch (and 360 E Winchester `xell.bin`):**
+     `https://github.com/alex-free/xell-reloaded/releases/download/v0.993-d4f08b4/xelllaunch-v0.993-d4f08b4.zip`
+   * **Non-Winchester consoles (Fat / Trinity / Corona — tick/untick "360 E" accordingly):**
+     `https://github.com/Free60Project/xell-reloaded/releases/download/v0.993/XeLL_Reloaded-2stages-v0.993.tar.gz`
+4. **Simple 360 NAND Flasher v1.5b Read-Only (optional safe NAND + CPU key backup):**
+   * `https://github.com/alex-free/XDK_Projects/releases/download/v1.5b/simple-360-nand-flasher-v1.5b-read-only.zip`
+
+---
+
+## Critical Hardware Safety Rules
+
+* Never format, repartition, or delete existing files on the USB stick; only copy to an already-formatted **FAT32** USB drive.
+* **Never put `updflash.bin`, `updxell.bin`, `kboot.conf`, `xenon.z`, `vmlinux`, or a stray root `default.xex`** on the root of the stick (NAND flash / E71 hazard).
+* Always use Xbox 360 apps via subfolders (e.g. `Apps/XeLL Launch/`, `Apps/GarlicOracle/`) and keep the console offline from Xbox Live while running unshackled/BadUpdate payloads.
+* Safely unmount/eject the USB stick before unplugging, and note that Bad Update / ABadAvatar resets on full power-off (non-persistent by design).

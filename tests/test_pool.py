@@ -3,6 +3,7 @@ the [servers.NAME] settings tables, the thinking switch, and the runner working 
 
 Fake servers run on this computer only (127.0.0.1). Run from the project folder:  python -m unittest discover -s tests
 """
+import atexit
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 _TEST_HOME = tempfile.mkdtemp(prefix="garlic-queue-test-home-")
+atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 os.environ["GARLIC_QUEUE_HOME"] = _TEST_HOME
 os.environ.pop("GARLIC_QUEUE_CONFIG", None)
 

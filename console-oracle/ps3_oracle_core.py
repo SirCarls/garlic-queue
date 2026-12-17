@@ -18,6 +18,7 @@ import sys
 import tarfile
 import threading
 import time
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,7 +26,17 @@ import zipfile
 import zlib
 from pathlib import Path
 
-WORK_DIR = Path(__file__).resolve().parent
+# CODE_DIR holds the builder's own files (this file, oracle/, tools/, x360/source): it is only read. WORK_DIR holds
+# everything a build creates or downloads (.runtime, .ps3dev, .xenondev, source/, build/, x360/, keys, .pkg/.elf32).
+# When GARLIC_CONSOLE_WORK_DIR is unset (standalone launch_webui.sh), WORK_DIR == CODE_DIR.
+CODE_DIR = Path(__file__).resolve().parent
+_WORK_OVERRIDE = os.environ.get("GARLIC_CONSOLE_WORK_DIR", "").strip()
+WORK_DIR = Path(_WORK_OVERRIDE).expanduser().resolve() if _WORK_OVERRIDE else CODE_DIR
+
+USB_WRITES_CLEARED = False
+USB_OFF_MESSAGE = ("Writing to USB sticks and drive folders is switched off in this version until its drive-safety "
+                   "check has passed an independent review. Nothing was written.")
+
 RUNTIME_DIR = WORK_DIR / ".runtime"
 ENV_DIR = RUNTIME_DIR / "env"
 ENV_BIN = ENV_DIR / "bin"
@@ -36,10 +47,11 @@ TOOLCHAIN_DIR = WORK_DIR / ".ps3dev"
 SOURCE_DIR = WORK_DIR / "source"
 BUILD_DIR = WORK_DIR / "build"
 CONFIG_FILE = WORK_DIR / "builder_config.json"  # holds your keys and addresses: never publish it
-ORACLE_DIR = WORK_DIR / "oracle"
+ORACLE_DIR = CODE_DIR / "oracle"
 
 sys.path.insert(0, str(ORACLE_DIR))
 import ops_table  # noqa: E402  (the shared PS3 / Xbox 360 instruction table)
+import x360_usb_safety as usb_safety  # noqa: E402 (fail-closed EFI/USB safety guards)
 
 
 def install_oracle_sources(dest: Path, target: str) -> str:
@@ -71,39 +83,28 @@ PS3DEV_RELEASES_API = "https://api.github.com/repos/ps3dev/ps3dev/releases"
 # Xbox 360 (libxenon). Pinned to the commit the 360 program was checked against.
 LIBXENON_COMMIT = "6be28d945d6a26919ec451db62c2b23bda0cd6a4"
 LIBXENON_TARBALL = f"https://github.com/Free60Project/libxenon/archive/{LIBXENON_COMMIT}.tar.gz"
+X360_CODE_DIR = CODE_DIR / "x360"
 X360_DIR = WORK_DIR / "x360"
 XENON_DIR = WORK_DIR / ".xenondev"
 XENON_PREFIX = XENON_DIR / "xenon"
 X360_ELF = X360_DIR / "xenon_oracle.elf32"
 # Peer Pressure (grimdoomer), the Xbox 360 soft mod. Not shipped: the user downloads its release zips from
 # https://github.com/grimdoomer/Xbox360PeerPressure/releases and puts them in x360/peer-pressure/ (see ABOUT.md there).
-PEER_PRESSURE_DIR = X360_DIR / "peer-pressure"
+PEER_PRESSURE_DIR = next((d for d in (X360_DIR / "peer-pressure", X360_CODE_DIR / "peer-pressure") if d.is_dir()),
+                         X360_DIR / "peer-pressure")
 # Files XeLL Reloaded starts before xenon.elf; the first two rewrite the console's flash memory.
 XELL_FIRST = ("updflash.bin", "updxell.bin", "kboot.conf", "xenon.z", "vmlinux")
 PEER_PRESSURE_RELEASES = "https://github.com/grimdoomer/Xbox360PeerPressure/releases"
 # Rock Band Blitz demo, the game Peer Pressure's installer starts from (its title ID on the 360).
 RBB_TITLE_DIR = ("Content", "0000000000000000", "5841122D")
 # Bad Update stick from the user's own downloads (README "Bad Update"); see x360/badupdate/ABOUT.md.
-BADUPDATE_DIR = X360_DIR / "badupdate"
+BADUPDATE_DIR = next((d for d in (X360_DIR / "badupdate", X360_CODE_DIR / "badupdate") if d.is_dir()),
+                     X360_DIR / "badupdate")
 
 
 def usb_filesystem(path: Path) -> str:
-    """The file system type of the drive holding path ("vfat" for FAT32 on Linux), or "" if this system can't say.
-    Reads /proc/mounts only: nothing is mounted, checked or changed."""
-    try:
-        target = str(path.resolve())
-        best, fs = "", ""
-        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                mnt = parts[1].replace("\\040", " ")
-                if (target == mnt or target.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best):
-                    best, fs = mnt, parts[2]
-        return fs
-    except OSError:
-        return ""
+    """The file system type of the drive holding path (Linux, Windows, and WSL 2; read-only)."""
+    return usb_safety.usb_filesystem(path)
 # Host build tools for the cross compiler, installed into the portable runtime (conda-forge).
 HOST_ONLY_VARS = ("CPPFLAGS", "LDFLAGS", "CC", "CXX")  # for building the cross compiler, not libxenon
 X360_TOOLCHAIN_PKGS = ("gcc", "gxx", "make", "bison", "flex", "texinfo", "wget", "patch", "m4", "diffutils",
@@ -120,6 +121,7 @@ BUILD_CONFIG_H_TEMPLATE = """\
 #define DEFAULT_PORT {port}
 #define DEFAULT_API_KEY "{api_key}"
 #define APP_ID_STR "{appid}"
+#define BUILD_STAMP "{stamp}"
 """
 
 MAKEFILE_TEMPLATE = """\
@@ -163,7 +165,28 @@ clean:
 \t@rm -rf build $(TARGET).elf $(TARGET).self $(TARGET).fake.self $(TARGET).pkg $(TARGET).gnpdrm.pkg
 """
 
-MAIN_C_TEMPLATE = r"""#include <stdio.h>
+MAIN_C_TEMPLATE = r"""/* PlayStation 3 Cell PPU + RSX + Backwards-Compatible PS2 Oracle (PSL1GHT).
+ * Hardened, Fast & User-Friendly TV UI edition (v2.23.0 suite):
+ * - Fast RSX display: draws TV UI into cached main-RAM shadow buffer with 64-bit
+ *   paired fills and bursts only dirty rows into RSX VRAM (huge speedup at 1080p).
+ * - Fast LAN throughput: enables TCP_NODELAY, coalesces small HTTP replies into 1
+ *   TCP send, and throttles TV redraws to 1 Hz during active garlic-queue bursts
+ *   while keeping 30 Hz controller responsiveness and non-blocking XMB flips.
+ * - Live RSX GPU module: queries real RSX VRAM/IO/clocks via gcmGetConfiguration()
+ *   and serves GET /api/rsx + POST /rsx-surface (pitch/swizzle/format sizing).
+ * - Safe PS2 Backwards-Compatibility module: read-only detection of CECHA/CECHB
+ *   (full EE+GS hardware) vs CECHC/CECHE (partial GS hardware) vs non-BC models
+ *   via IDPS Product Sub Code byte 7 (immediately scrubbed from RAM, NEVER logged
+ *   or transmitted) + optional USRDIR/ps2_model.txt override for HEN; serves
+ *   GET /api/ps2 + POST /ps2-check (ELF/IRX inspection, strict Not assessed tag
+ *   for live MIPS R5900 execution).
+ * - User-friendly controls: D-pad + Left Stick navigation, Cross=Select,
+ *   Circle=Back/Cancel/Clear, Square=Self-test (with live "Running..." redraw),
+ *   Triangle=Quick Setup Guide, startup held-button guard, 2-press Exit confirm.
+ * - Hardened safety: clamped snprintf headers, JSON string escaping, stack
+ *   X-API-Key scrubbing, bounded serve_link(), and zero flash/NAND writes.
+ */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -176,6 +199,10 @@ MAIN_C_TEMPLATE = r"""#include <stdio.h>
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+/* PSL1GHT ships no <netinet/tcp.h>; lv2's BSD-style stack uses standard TCP_NODELAY=1. */
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
 #include <arpa/inet.h>
 #include <net/net.h>
 #include <net/netctl.h>
@@ -189,6 +216,7 @@ MAIN_C_TEMPLATE = r"""#include <stdio.h>
 #include <usb/usb.h>
 #include <sys/file.h>
 #include <sys/thread.h>
+#include <ppu-lv2.h>
 #include <stdarg.h>
 #include "build_config.h"
 #include "tinyexpr.h"
@@ -204,28 +232,37 @@ MAIN_C_TEMPLATE = r"""#include <stdio.h>
 #define SO_NBIO 0x1200
 #endif
 
-#define CONFIG_PATH      "/dev_hdd0/game/" APP_ID_STR "/USRDIR/config.txt"
-#define APIKEY_PATH      "/dev_hdd0/game/" APP_ID_STR "/USRDIR/api_key.txt"
-#define BUF_SIZE         (ORACLE_MAX_BATCH * ORACLE_REC_SIZE + 4096)
-#define MAX_EXPR         256
-#define MAX_PAREN_DEPTH  16
-#define MAX_RECV_CHUNKS  1024
+#ifndef BUILD_STAMP
+#define BUILD_STAMP "unknown"
+#endif
+
+LV2_SYSCALL lv2_get_console_id(uint8_t *out16) {
+    lv2syscall1(870, (u64)(uintptr_t)out16);
+    return_to_user_prog(s32);
+}
+
+#define CONFIG_PATH "/dev_hdd0/game/" APP_ID_STR "/USRDIR/config.txt"
+#define APIKEY_PATH "/dev_hdd0/game/" APP_ID_STR "/USRDIR/api_key.txt"
+#define PS2MOD_PATH "/dev_hdd0/game/" APP_ID_STR "/USRDIR/ps2_model.txt"
+#define BUF_SIZE (ORACLE_MAX_BATCH * ORACLE_REC_SIZE + 4096)
+#define MAX_EXPR 256
+#define MAX_PAREN_DEPTH 16
+#define MAX_RECV_CHUNKS 1024
 #define CHUNK_TIMEOUT_MS 250
-#define CLOSE_WAIT_MS    250   /* how long a finished connection waits for the client to close first */
-#define MAX_REQ_MS       5000
-#define MAX_STRUCT_FMT   32
+#define CLOSE_WAIT_MS 250 /* how long a finished connection waits for the client to close first */
+#define MAX_REQ_MS 5000
+#define MAX_STRUCT_FMT 32
 #define MAX_STRUCT_BYTES 128
 
 typedef union {
     __vector unsigned char vu8;
     __vector float vf32;
-    uint8_t  u8[16];
+    uint8_t u8[16];
     uint32_t u32[4];
-    float    f32[4];
+    float f32[4];
 } __attribute__((aligned(16))) vmx_reg_t;
 
-static int app_running = 1;
-/* Where the main loop is, for the watchdog in the diagnostic trace (see trace() below). */
+static volatile int app_running = 1; /* PS3_SOFTLOCK_HARDENED_V1 */
 static const char *volatile loop_stage = "startup";
 static volatile u32 loop_turns = 0, renders = 0, presents = 0;
 static void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -235,57 +272,283 @@ static int current_port = DEFAULT_PORT;
 static int req_count = 0;
 static int blocked_count = 0;
 static int dirty = 1;
+static uint32_t boot_ms = 0, last_net_ms = 0;
 static char api_key[64] = DEFAULT_API_KEY;
-static char last_status[80] = "Ready.";
-/* The last few calls, newest first, for the TV screen: "#12  network     fadds -> 3.5". How each call
- * arrived is named, never the caller's address, and keys are never shown. */
-#define RECENT_CALLS 5
+static char last_status[80] = "Waiting for first request";
+
+#define RECENT_CALLS 3
 static char recent_calls[RECENT_CALLS][TVUI_LINE_LEN];
 static int recent_count = 0;
 static const char *call_via = "network";
 
+/* Zero-allocation circular activity log (RAM-only, zero HDD fsync overhead, no secrets/IDPS). */
+#define LOG_CAP 32
+#define LOG_TEXT_LEN 72
+typedef struct {
+    uint32_t ms;
+    uint32_t color;
+    char text[LOG_TEXT_LEN];
+} log_entry_t;
+
+static log_entry_t app_logs[LOG_CAP];
+static unsigned log_head = 0;
+static unsigned log_total = 0;
+static int log_mode = 0;
+static int log_scroll = 0;
+
+/* ----------------------------------------------------- security helpers */
+
+static void secure_wipe(void *ptr, size_t n) {
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (n--) *p++ = 0;
+}
+
+static void json_escape_copy(char *dst, size_t dst_sz, const char *src) {
+    if (dst_sz == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 1 < dst_sz; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '"' || ch == '\\') {
+            if (j + 2 >= dst_sz) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)ch;
+        } else if (ch >= 0x20 && ch <= 0x7E) {
+            dst[j++] = (char)ch;
+        } else {
+            dst[j++] = ' ';
+        }
+    }
+    dst[j] = '\0';
+}
+
+/* ------------------------------------------- RSX GPU & PS2 BC hardware info */
+
+typedef struct {
+    int ready;
+    int hw_ok;
+    u32 vram_mb;
+    u32 io_mb;
+    u32 core_mhz;
+    u32 mem_mhz;
+    u32 ping_us;
+    int width;
+    int height;
+    int pitch;
+} rsx_hw_info_t;
+
+typedef struct {
+    int probed;
+    int has_ps2_hw;     /* 1 on CECHA/CECHB (EE+GS) and CECHC/CECHE (GS-only) */
+    int has_ee_hw;      /* 1 on CECHA/CECHB only */
+    int has_gs_hw;      /* 1 on CECHA/CECHB/CECHC/CECHE */
+    int has_ps2emu_dir; /* /dev_flash/ps2emu readable */
+    int has_ps2_emu;    /* /dev_flash/ps2emu/ps2_emu.self (full EE+GS) */
+    int has_ps2_gxemu;  /* /dev_flash/ps2emu/ps2_gxemu.self (partial GS) */
+    int has_ps2_netemu; /* /dev_flash/ps2emu/ps2_netemu.self (software) */
+    int has_ps2iso_dir; /* /dev_hdd0/PS2ISO (CFW Cobra / webMAN MOD) */
+    int has_ps2_classics; /* /dev_hdd0/game/PS2U10000 (HEN PS2 Classics Placeholder) */
+    char model_code[24];
+    char bc_mode[24];   /* "full_ee_gs", "partial_gs_only", "software_only", "unknown_hen" */
+    char emu_hint[24];  /* "ps2_emu", "ps2_gxemu", "ps2_netemu" */
+    char summary[64];
+} ps2_bc_info_t;
+
+static rsx_hw_info_t rsx_info;
+static ps2_bc_info_t ps2_info;
+static char model_txt[80] = "PlayStation 3 Cell PPU";
+
+static void set_ps2_tier(const char *model, const char *bc_mode, const char *emu, int ee, int gs, const char *sum) {
+    ps2_info.probed = 1;
+    ps2_info.has_ee_hw = ee;
+    ps2_info.has_gs_hw = gs;
+    ps2_info.has_ps2_hw = (ee || gs) ? 1 : 0;
+    snprintf(ps2_info.model_code, sizeof(ps2_info.model_code), "%s", model);
+    snprintf(ps2_info.bc_mode, sizeof(ps2_info.bc_mode), "%s", bc_mode);
+    snprintf(ps2_info.emu_hint, sizeof(ps2_info.emu_hint), "%s", emu);
+    snprintf(ps2_info.summary, sizeof(ps2_info.summary), "%s", sum);
+}
+
+static int apply_ps2_override_file(void) {
+    FILE *f = fopen(PS2MOD_PATH, "r");
+    if (!f) return 0;
+    char buf[32] = {0};
+    int got = (fscanf(f, "%31s", buf) == 1);
+    fclose(f);
+    if (!got) return 0;
+    for (char *p = buf; *p; p++) *p = (char)tolower((unsigned char)*p);
+    if (strcmp(buf, "cecha") == 0 || strcmp(buf, "full") == 0 || strcmp(buf, "ee_gs") == 0) {
+        set_ps2_tier("CECHA (override)", "full_ee_gs", "ps2_emu", 1, 1, "PS2 BC: CECHA Full HW (EE+GS / ps2_emu)");
+        return 1;
+    }
+    if (strcmp(buf, "decha") == 0) {
+        set_ps2_tier("DECHA (override)", "full_ee_gs", "ps2_emu", 1, 1, "PS2 BC: DECHA Full HW (EE+GS / ps2_emu)");
+        return 1;
+    }
+    if (strcmp(buf, "cechb") == 0) {
+        set_ps2_tier("CECHB (override)", "full_ee_gs", "ps2_emu", 1, 1, "PS2 BC: CECHB Full HW (EE+GS / ps2_emu)");
+        return 1;
+    }
+    if (strcmp(buf, "cechc") == 0 || strcmp(buf, "partial") == 0 || strcmp(buf, "gs") == 0) {
+        set_ps2_tier("CECHC (override)", "partial_gs_only", "ps2_gxemu", 0, 1, "PS2 BC: CECHC Partial HW (GS / ps2_gxemu)");
+        return 1;
+    }
+    if (strcmp(buf, "ceche") == 0) {
+        set_ps2_tier("CECHE (override)", "partial_gs_only", "ps2_gxemu", 0, 1, "PS2 BC: CECHE Partial HW (GS / ps2_gxemu)");
+        return 1;
+    }
+    if (strcmp(buf, "slim") == 0 || strcmp(buf, "cech2000") == 0 || strcmp(buf, "cech2100") == 0 ||
+        strcmp(buf, "cech2500") == 0 || strcmp(buf, "cech3000") == 0) {
+        set_ps2_tier("Slim (override)", "software_netemu", "ps2_netemu", 0, 0, "PS2 SW: Slim (ps2_netemu + GS/ELF tools)");
+        return 1;
+    }
+    if (strcmp(buf, "superslim") == 0 || strcmp(buf, "cech4000") == 0 ||
+        strcmp(buf, "cech4200") == 0 || strcmp(buf, "cech4300") == 0) {
+        set_ps2_tier("SuperSlim (ovr)", "software_netemu", "ps2_netemu", 0, 0, "PS2 SW: SuperSlim (ps2_netemu + tools)");
+        return 1;
+    }
+    if (strcmp(buf, "none") == 0 || strcmp(buf, "netemu") == 0) {
+        set_ps2_tier("Non-BC (override)", "software_netemu", "ps2_netemu", 0, 0, "PS2 SW: Non-BC (ps2_netemu + GS/ELF tools)");
+        return 1;
+    }
+    return 0;
+}
+
+/* Read-only, privacy-safe PS2 BC detection: reads ONLY IDPS byte 7 (Product Sub Code)
+ * via syscall 870 and immediately wipes the 16-byte IDPS buffer from stack RAM.
+ * IDPS is NEVER logged, displayed, or transmitted. Gracefully degrades on PS3HEN. */
+static void detect_ps2_bc_hardware(void) {
+    memset(&ps2_info, 0, sizeof(ps2_info));
+    sysFSStat st;
+    ps2_info.has_ps2emu_dir = (sysLv2FsStat("/dev_flash/ps2emu", &st) == 0);
+    ps2_info.has_ps2_emu = (sysLv2FsStat("/dev_flash/ps2emu/ps2_emu.self", &st) == 0);
+    ps2_info.has_ps2_gxemu = (sysLv2FsStat("/dev_flash/ps2emu/ps2_gxemu.self", &st) == 0);
+    ps2_info.has_ps2_netemu = (sysLv2FsStat("/dev_flash/ps2emu/ps2_netemu.self", &st) == 0);
+    ps2_info.has_ps2iso_dir = (sysLv2FsStat("/dev_hdd0/PS2ISO", &st) == 0);
+    ps2_info.has_ps2_classics = (sysLv2FsStat("/dev_hdd0/game/PS2U10000", &st) == 0);
+
+    if (apply_ps2_override_file()) {
+        snprintf(model_txt, sizeof(model_txt), "PlayStation 3 %s (Cell PPU + RSX)", ps2_info.model_code);
+        return;
+    }
+
+    uint8_t idps[16];
+    memset(idps, 0, sizeof(idps));
+    s32 rc = lv2_get_console_id(idps);
+    uint8_t sub_code = (rc == 0) ? idps[7] : 0;
+    secure_wipe(idps, sizeof(idps));
+
+    if (rc == 0 && sub_code != 0) {
+        switch (sub_code) {
+            case 0x01:
+                set_ps2_tier("CECHA", "full_ee_gs", "ps2_emu", 1, 1, "PS2 BC: CECHA Full HW (EE+GS / ps2_emu)");
+                break;
+            case 0x02:
+                set_ps2_tier("CECHB", "full_ee_gs", "ps2_emu", 1, 1, "PS2 BC: CECHB Full HW (EE+GS / ps2_emu)");
+                break;
+            case 0x03:
+                set_ps2_tier("CECHC", "partial_gs_only", "ps2_gxemu", 0, 1, "PS2 BC: CECHC Partial HW (GS / ps2_gxemu)");
+                break;
+            case 0x04:
+                set_ps2_tier("CECHE", "partial_gs_only", "ps2_gxemu", 0, 1, "PS2 BC: CECHE Partial HW (GS / ps2_gxemu)");
+                break;
+            case 0x05: case 0x06: case 0x07: case 0x08:
+                set_ps2_tier("Phat Non-BC", "software_netemu", "ps2_netemu", 0, 0,
+                             "PS2 SW: Phat Non-BC (ps2_netemu + tools)");
+                break;
+            case 0x09: case 0x0A: case 0x0B: case 0x0C:
+                set_ps2_tier("PS3 Slim", "software_netemu", "ps2_netemu", 0, 0,
+                             "PS2 SW: Slim (ps2_netemu + GS/ELF tools)");
+                break;
+            case 0x0D: case 0x0E: case 0x0F: case 0x10:
+                set_ps2_tier("PS3 SuperSlim", "software_netemu", "ps2_netemu", 0, 0,
+                             "PS2 SW: SuperSlim (ps2_netemu + tools)");
+                break;
+            default: {
+                char mcode[24];
+                snprintf(mcode, sizeof(mcode), "PS3-rev0x%02x", (unsigned)sub_code);
+                set_ps2_tier(mcode, "software_netemu", "ps2_netemu", 0, 0,
+                             "PS2 SW: Non-BC (ps2_netemu + tools)");
+                break;
+            }
+        }
+        snprintf(model_txt, sizeof(model_txt), "PlayStation 3 %s (Cell PPU + RSX)", ps2_info.model_code);
+    } else {
+        /* HEN or restricted LV2: PS2 GS/ELF/BIN.ENC tools & ps2_netemu still work on Slim/Super Slim! */
+        set_ps2_tier("PS3 (HEN/Std)", "software_netemu_hen", "ps2_netemu", 0, 0,
+                     ps2_info.has_ps2_netemu
+                         ? "PS2 SW: HEN/Slim (ps2_netemu OK + tools)"
+                         : "PS2 SW: HEN/Slim (GS/ELF/IRX tools OK)");
+        snprintf(model_txt, sizeof(model_txt), "PlayStation 3 (Cell PPU + RSX)");
+    }
+}
+
+uint32_t oracle_now_ms(void);
+
+static void log_push(uint32_t color, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void log_push(uint32_t color, const char *fmt, ...) {
+    log_entry_t *e = &app_logs[log_head];
+    e->ms = boot_ms ? (uint32_t)(oracle_now_ms() - boot_ms) : 0u;
+    e->color = color ? color : TVUI_TEXT;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->text, sizeof(e->text), fmt, ap);
+    va_end(ap);
+    for (char *p = e->text; *p; p++) {
+        if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7E) *p = ' ';
+    }
+    log_head = (log_head + 1u) % LOG_CAP;
+    log_total++;
+    dirty = 1;
+}
+
 static void recent_push(const char *what, int status) {
     for (int k = RECENT_CALLS - 1; k > 0; k--) memcpy(recent_calls[k], recent_calls[k - 1], TVUI_LINE_LEN);
     if (status == 200)
-        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-5d %-10s %s", req_count, call_via, what);
+        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-4d %-7s %.44s", req_count, call_via, what);
     else
-        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-5d %-10s %s (error %d)", req_count, call_via, what, status);
+        snprintf(recent_calls[0], TVUI_LINE_LEN, "#%-4d %-7s %.36s (e%d)", req_count, call_via, what, status);
     if (recent_count < RECENT_CALLS) recent_count++;
+    log_push(status == 200 ? TVUI_GREEN : TVUI_RED, "%s", recent_calls[0]);
     dirty = 1;
 }
+
 static char ps3_ip[64] = "Checking LAN...";
 static uint32_t my_ip, my_mask; /* host order; 0 until known */
 
+/* Fast double-buffered RSX display with cached main-RAM shadow buffer */
 static gcmContextData *gcm_ctx = NULL;
+static void *rsx_host_mem = NULL;
 static u32 *fb_buf[2] = {NULL, NULL};
 static u32 fb_off[2] = {0, 0};
+static u32 *shadow_fb = NULL;
+static u32 *shown_fb[2] = {NULL, NULL};
+static u32 *rsx_scratch = NULL;
+static u32 rsx_scratch_off = 0;
 static int fb_w = 1280, fb_h = 720, fb_pitch = 5120, fb_stride = 1280;
 static int cur_fb = 0, first_fb = 1;
 
-/* On-TV panel (oracle/tvui.c): pad, USB keyboard and USB mouse. */
 static tvui_t ui;
-static link_t lk; /* USB link, see link_poll */
-static link_t bk; /* the same link over a USB Bluetooth adapter, see link_poll */
-static btlink_t bt;           /* Bluetooth link, see poll_keyboards */
-static int bt_port = -1;      /* keyboard port that announced itself as the link, or -1 */
-static int bt_session = 0;    /* the link sent the right key */
+static link_t lk;
+static link_t bk;
+static btlink_t bt;
+static int bt_port = -1;
+static int bt_session = 0;
 static unsigned bt_requests = 0;
+static int help_mode = 0;
 static char test_msg[TVUI_LINE_LEN] = "";
 static uint32_t test_color = 0;
-enum { B_SERVER, B_PORT_DOWN, B_PORT_UP, B_SAVE, B_SELFTEST, B_SPEED, B_EXIT };
+enum { B_SERVER, B_PORT_DOWN, B_PORT_UP, B_SAVE, B_SELFTEST, B_SPEED, B_LOGS, B_HELP, B_EXIT };
 
-/* Set when the PS button menu closes: the pads start fresh and the whole picture is drawn again. */
 static volatile int menu_closed = 0;
 static void sysutil_cb(u64 status, u64 param, void *userdata) {
     (void)param;
     (void)userdata;
-    trace("system event 0x%04x", (unsigned)status);
     if (status == SYSUTIL_EXIT_GAME) app_running = 0;
     if (status == SYSUTIL_MENU_CLOSE || status == SYSUTIL_DRAW_END) menu_closed = 1;
 }
 
 const char *oracle_model(void) {
-    return "PlayStation 3 Cell PPU";
+    return model_txt;
 }
 
 uint32_t oracle_now_ms(void) {
@@ -301,14 +564,21 @@ static long elapsed_ms(const struct timeval *start) {
 }
 
 static int init_video(void) {
-    void *host_addr = memalign(1024 * 1024, 1024 * 1024);
-    if (!host_addr) return -1;
-    if (rsxInit(&gcm_ctx, 0x10000, 1024 * 1024, host_addr) != 0 || !gcm_ctx) return -1;
+    rsx_host_mem = memalign(1024 * 1024, 1024 * 1024);
+    if (!rsx_host_mem) return -1;
+    if (rsxInit(&gcm_ctx, 0x10000, 1024 * 1024, rsx_host_mem) != 0 || !gcm_ctx) {
+        free(rsx_host_mem);
+        rsx_host_mem = NULL;
+        return -1;
+    }
 
     videoState state;
     videoResolution res;
-    if (videoGetState(0, 0, &state) != 0) return -1;
-    if (videoGetResolution(state.displayMode.resolution, &res) != 0) return -1;
+    if (videoGetState(0, 0, &state) != 0 ||
+        videoGetResolution(state.displayMode.resolution, &res) != 0 ||
+        res.width <= 0 || res.height <= 0) {
+        goto fail;
+    }
 
     fb_w = res.width;
     fb_h = res.height;
@@ -327,7 +597,7 @@ static int init_video(void) {
         if (videoConfigure(0, &vcfg, NULL, 0) == 0) { cfg_ok = 1; break; }
         usleep(20000);
     }
-    if (!cfg_ok) return -1;
+    if (!cfg_ok) goto fail;
 
     for (int tries = 0; tries < 50; tries++) {
         if (videoGetState(0, 0, &state) == 0 && state.state != VIDEO_STATE_BUSY) break;
@@ -335,16 +605,91 @@ static int init_video(void) {
     }
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
+    size_t fb_bytes = (size_t)fb_h * (size_t)fb_pitch;
     for (int i = 0; i < 2; i++) {
-        fb_buf[i] = (u32 *)rsxMemalign(64, (size_t)fb_h * (size_t)fb_pitch);
-        if (!fb_buf[i]) return -1;
-        if (rsxAddressToOffset(fb_buf[i], &fb_off[i]) != 0) return -1;
-        if (gcmSetDisplayBuffer(i, fb_off[i], (u32)fb_pitch, (u32)fb_w, (u32)fb_h) != 0) return -1;
+        fb_buf[i] = (u32 *)rsxMemalign(64, fb_bytes);
+        if (!fb_buf[i] || rsxAddressToOffset(fb_buf[i], &fb_off[i]) != 0 ||
+            gcmSetDisplayBuffer(i, fb_off[i], (u32)fb_pitch, (u32)fb_w, (u32)fb_h) != 0) {
+            goto fail;
+        }
     }
     gcmResetFlipStatus();
+
+    /* Allocate cached main-RAM shadow + per-backbuffer diff buffers for fast 1080p redraws. */
+    shadow_fb = (u32 *)memalign(64, fb_bytes);
+    shown_fb[0] = (u32 *)memalign(64, fb_bytes);
+    shown_fb[1] = (u32 *)memalign(64, fb_bytes);
+    if (shadow_fb && shown_fb[0] && shown_fb[1]) {
+        memset(shadow_fb, 0, fb_bytes);
+        memset(shown_fb[0], 0xFF, fb_bytes);
+        memset(shown_fb[1], 0xFF, fb_bytes);
+    } else {
+        free(shadow_fb);
+        free(shown_fb[0]);
+        free(shown_fb[1]);
+        shadow_fb = shown_fb[0] = shown_fb[1] = NULL;
+    }
+
+    /* Allocate 4 KiB offscreen RSX VRAM scratch buffer for real GPU fence/VRAM checks. */
+    rsx_scratch = (u32 *)rsxMemalign(64, 4096);
+    if (rsx_scratch && rsxAddressToOffset(rsx_scratch, &rsx_scratch_off) != 0) {
+        rsx_scratch = NULL;
+        rsx_scratch_off = 0;
+    }
+
+    /* Probe live RSX GPU hardware configuration (read-only) with Hz->MHz guard. */
+    gcmConfiguration gcfg;
+    memset(&gcfg, 0, sizeof(gcfg));
+    gcmGetConfiguration(&gcfg);
+    u32 cfreq = gcfg.coreFreq > 10000u ? (gcfg.coreFreq / 1000000u) : gcfg.coreFreq;
+    u32 mfreq = gcfg.memoryFreq > 10000u ? (gcfg.memoryFreq / 1000000u) : gcfg.memoryFreq;
+    rsx_info.ready = 1;
+    rsx_info.vram_mb = (u32)(gcfg.localSize / (1024u * 1024u));
+    rsx_info.io_mb = (u32)(gcfg.ioSize / (1024u * 1024u));
+    rsx_info.core_mhz = cfreq;
+    rsx_info.mem_mhz = mfreq;
+    rsx_info.width = fb_w;
+    rsx_info.height = fb_h;
+    rsx_info.pitch = fb_pitch;
     return 0;
+
+fail:
+    free(rsx_host_mem);
+    rsx_host_mem = NULL;
+    gcm_ctx = NULL;
+    fb_buf[0] = fb_buf[1] = NULL;
+    return -1;
 }
 
+/* Exercises real offscreen RSX VRAM + monotonic command-buffer fence without touching display buffers. */
+static u32 rsx_fence_seq = 0x52530000u;
+static int rsx_selftest(void) {
+    if (!gcm_ctx || !rsx_scratch) {
+        rsx_info.hw_ok = 0;
+        return 0;
+    }
+    u32 ref = ++rsx_fence_seq;
+    if (ref <= 1u) ref = rsx_fence_seq = 0x52530001u; /* avoid 0 and exit ref 1 */
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    volatile u32 *v = (volatile u32 *)rsx_scratch;
+    u32 seed = 0xA55A0000u ^ (ref & 0xFFFFu);
+    for (u32 k = 0; k < 256u; k++) v[k] = seed ^ (k * 0x01010101u);
+    rsxFlushBuffer(gcm_ctx);
+    rsxFinish(gcm_ctx, ref);
+    int ok = 1;
+    for (u32 k = 0; k < 256u; k++) {
+        if (v[k] != (seed ^ (k * 0x01010101u))) { ok = 0; break; }
+        v[k] = 0u;
+    }
+    gettimeofday(&t1, NULL);
+    long du = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec);
+    rsx_info.ping_us = du > 0 ? (u32)du : 1u;
+    rsx_info.hw_ok = ok;
+    return ok;
+}
+
+/* Fast 64-bit paired rectangle fill (runs in cached main RAM when shadow_fb is active). */
 static void fb_fill(void *ctx, int x, int y, int w, int h, uint32_t rgb) {
     u32 *fb = (u32 *)ctx;
     if (x < 0) { w += x; x = 0; }
@@ -352,55 +697,178 @@ static void fb_fill(void *ctx, int x, int y, int w, int h, uint32_t rgb) {
     if (x + w > fb_w) w = fb_w - x;
     if (y + h > fb_h) h = fb_h - y;
     if (w <= 0 || h <= 0) return;
+    u64 pair = ((u64)rgb << 32) | (u64)rgb;
     for (int j = y; j < y + h; j++) {
         u32 *row = fb + (size_t)j * (size_t)fb_stride + x;
-        for (int i = 0; i < w; i++) row[i] = rgb;
+        int i = 0;
+        if ((((uintptr_t)row) & 7u) != 0 && i < w) row[i++] = rgb;
+        u64 *row64 = (u64 *)(row + i);
+        int pairs = (w - i) >> 1;
+        for (int k = 0; k < pairs; k++) row64[k] = pair;
+        i += pairs << 1;
+        if (i < w) row[i] = rgb;
     }
 }
 
+/* Push ONLY modified rows from cached shadow_fb into RSX VRAM using strictly 8-byte aligned u64 stores. */
+static void blit_shadow_to_vram(int buf_idx) {
+    u32 *dst = fb_buf[buf_idx];
+    u32 *prev = shown_fb[buf_idx];
+    size_t row_bytes = (size_t)fb_w * sizeof(u32);
+    /* fb_stride is 64-byte aligned (multiple of 16 u32s), so row_u64 always stays within row pitch. */
+    size_t row_u64 = ((size_t)fb_w + 1u) >> 1;
+    for (int y = 0; y < fb_h; y++) {
+        size_t off = (size_t)y * (size_t)fb_stride;
+        u32 *src_row = shadow_fb + off;
+        u32 *prev_row = prev + off;
+        if (memcmp(src_row, prev_row, row_bytes) == 0) continue;
+        memcpy(prev_row, src_row, row_bytes);
+        const u64 *s64 = (const u64 *)src_row;
+        volatile u64 *d64 = (volatile u64 *)(dst + off);
+        for (size_t k = 0; k < row_u64; k++) d64[k] = s64[k];
+    }
+}
+
+/* All TV lines are strictly <= 66 chars and <= 11 lines so nothing overlaps on 480p/720p/1080p. */
 static void update_panel(void) {
     int i = 0;
-    tvui_set_line(&ui, i++, TVUI_CYAN, "Open on your PC : http://%s:%d/", ps3_ip, current_port);
-    /* The key is never put on the TV, not even in part: the screen may be filmed or streamed. */
-    tvui_set_line(&ui, i++, server_active ? TVUI_GREEN : TVUI_RED, "Server         : %s",
-                  server_active ? "running (subnet only, key needed, never shown)" : "stopped");
-    tvui_set_line(&ui, i++, TVUI_TEXT, "Instructions   : %u (table %.12s)", oracle_num_ops, oracle_table_hash);
-    tvui_set_line(&ui, i++, TVUI_TEXT, "Calls          : %d   refused: %d   last: %s", req_count, blocked_count,
-                  last_status);
-    if (bt_port >= 0)
-        tvui_set_line(&ui, i++, bt_session ? TVUI_GREEN : TVUI_YELLOW, "Bluetooth link : keyboard %d, %s, %u requests",
-                      bt_port + 1, bt_session ? "key accepted" : "waiting for the key", bt_requests);
-    if (pl2303_ready())
-        tvui_set_line(&ui, i++, TVUI_GREEN, "USB link       : %s, %u requests", pl2303_status(), lk.requests);
-    else
-        tvui_set_line(&ui, i++, TVUI_MUTED, "USB link       : %s", pl2303_status());
-    if (bta_ready())
-        tvui_set_line(&ui, i++, TVUI_GREEN, "BT adapter     : %s, %u requests", bta_status(), bk.requests);
-    else
-        tvui_set_line(&ui, i++, bta_state() == 0 ? TVUI_MUTED : TVUI_YELLOW, "BT adapter     : %s", bta_status());
-    tvui_set_line(&ui, i++, TVUI_CYAN, "Recent calls (newest first):");
-    if (recent_count == 0) tvui_set_line(&ui, i++, TVUI_MUTED, "  none yet");
-    for (int k = 0; k < recent_count; k++)
-        tvui_set_line(&ui, i++, k == 0 ? TVUI_GREEN : TVUI_TEXT, "  %s", recent_calls[k]);
-    ui.nlines = i;
+
+    if (log_mode) {
+        unsigned avail = log_total < LOG_CAP ? log_total : LOG_CAP;
+        int max_scroll = avail > 8u ? (int)(avail - 8u) : 0;
+        if (log_scroll < 0) log_scroll = 0;
+        if (log_scroll > max_scroll) log_scroll = max_scroll;
+        tvui_set_line(&ui, i++, TVUI_CYAN,
+                      "PS3 Activity Log (%u/%u) | L1/R1 Scroll | O Back",
+                      avail, log_total);
+        if (avail == 0) {
+            tvui_set_line(&ui, i++, TVUI_MUTED, "No log entries recorded yet.");
+        } else {
+            unsigned shown_n = avail < 8u ? avail : 8u;
+            for (unsigned k = 0; k < shown_n; k++) {
+                unsigned age = (unsigned)log_scroll + k;
+                unsigned idx = (log_head + LOG_CAP - 1u - age) % LOG_CAP;
+                const log_entry_t *e = &app_logs[idx];
+                unsigned sec = e->ms / 1000u;
+                tvui_set_line(&ui, i++, e->color, "[%02u:%02u] %.56s",
+                              (sec / 60u) % 100u, sec % 60u, e->text);
+            }
+        }
+        if (ui.nlines != i) { ui.nlines = i; ui.laid_out = 0; dirty = 1; }
+        tvui_set_label(&ui, B_SERVER, server_active ? "Stop server" : "Start server");
+        tvui_set_label(&ui, B_LOGS, "Back");
+        tvui_set_label(&ui, B_HELP, "Quick help");
+        tvui_set_note(&ui, TVUI_MUTED, "Dark UI | L1/R1 scroll logs | GET /api/logs | O=Back");
+        if (ui.dirty) dirty = 1;
+        return;
+    }
+
+    if (help_mode) {
+        tvui_set_line(&ui, i++, TVUI_CYAN,   "PS3 Quick Setup Guide (Press Triangle or Circle to return)");
+        tvui_set_line(&ui, i++, TVUI_TEXT,   "1. Address : http://%s:%d/ (local LAN only)", ps3_ip, current_port);
+        tvui_set_line(&ui, i++, TVUI_TEXT,   "2. On PC   : Use garlic-queue --on ps3 with your API key.");
+        tvui_set_line(&ui, i++, TVUI_CYAN,   "3. RSX GPU : /api/rsx, /rsx-test, /rsx-surface (%uMB)",
+                      (unsigned)rsx_info.vram_mb);
+        tvui_set_line(&ui, i++, ps2_info.has_ps2_hw ? TVUI_GREEN : TVUI_TEXT,
+                      "4. %.60s", ps2_info.summary);
+        tvui_set_line(&ui, i++, TVUI_TEXT,   "5. Logs    : Select 'Logs' or call GET /api/logs on LAN.");
+        tvui_set_line(&ui, i++, TVUI_TEXT,   "6. Safety  : Key & IDPS stay hidden; NEVER writes flash.");
+        tvui_set_line(&ui, i++, TVUI_MUTED,  "Controls   : D-pad/Stick move | X press | Square=Test");
+        if (ui.nlines != i) { ui.nlines = i; ui.laid_out = 0; dirty = 1; }
+        tvui_set_label(&ui, B_SERVER, server_active ? "Stop server" : "Start server");
+        tvui_set_label(&ui, B_LOGS, "Logs");
+        tvui_set_label(&ui, B_HELP, "Back");
+        tvui_set_note(&ui, TVUI_CYAN, "Press Triangle, Circle, or 'Back' to return to status.");
+        if (ui.dirty) dirty = 1;
+        return;
+    }
+
+    if (!server_active) {
+        tvui_set_line(&ui, i++, TVUI_RED, "Status  : PAUSED - Select 'Start server' to resume");
+    } else if (my_ip) {
+        tvui_set_line(&ui, i++, TVUI_GREEN, "Status  : READY - Listening for garlic-queue (--on ps3)");
+    } else {
+        tvui_set_line(&ui, i++, TVUI_YELLOW, "Status  : WAITING FOR LAN - Check Ethernet / Wi-Fi");
+    }
+
+    tvui_set_line(&ui, i++, my_ip ? TVUI_CYAN : TVUI_YELLOW,
+                  "Address : http://%s:%d/ (home LAN only)", ps3_ip, current_port);
+    tvui_set_line(&ui, i++, TVUI_TEXT,
+                  "Safety  : Local LAN only | Key hidden | Read-only flash");
+    tvui_set_line(&ui, i++, rsx_info.hw_ok ? TVUI_CYAN : TVUI_YELLOW,
+                  "RSX GPU : %dx%d %uMB %u/%uMHz (%uus %s)",
+                  rsx_info.width, rsx_info.height, (unsigned)rsx_info.vram_mb,
+                  (unsigned)rsx_info.core_mhz, (unsigned)rsx_info.mem_mhz,
+                  (unsigned)rsx_info.ping_us, rsx_info.hw_ok ? "OK" : "CHK");
+    tvui_set_line(&ui, i++, ps2_info.has_ps2_hw ? TVUI_GREEN : (ps2_info.has_ps2_netemu ? TVUI_CYAN : TVUI_MUTED),
+                  "%.64s", ps2_info.summary);
+    {
+        unsigned up_m = (unsigned)((oracle_now_ms() - boot_ms) / 60000u);
+        tvui_set_line(&ui, i++, TVUI_TEXT,
+                      "Counts  : %d req | %d blk | %u ops | Up %uh %02um",
+                      req_count, blocked_count, oracle_num_ops, up_m / 60u, up_m % 60u);
+    }
+    tvui_set_line(&ui, i++, TVUI_TEXT, "Last    : %.54s", last_status);
+
+    if (bt_port >= 0 && i < 10) {
+        tvui_set_line(&ui, i++, bt_session ? TVUI_GREEN : TVUI_YELLOW,
+                      "BT KB   : Port %d (%s, %u reqs)",
+                      bt_port + 1, bt_session ? "ready" : "waiting key", bt_requests);
+    }
+    if (pl2303_ready() && i < 10) {
+        tvui_set_line(&ui, i++, TVUI_GREEN, "USB Link: %.36s (%u reqs)", pl2303_status(), lk.requests);
+    }
+    if (bta_ready() && i < 10) {
+        tvui_set_line(&ui, i++, TVUI_GREEN, "BT Link : %.36s (%u reqs)", bta_status(), bk.requests);
+    }
+    /* Show the latest 2 timestamped log lines right on the home card (capped at 10 total lines). */
+    unsigned avail = log_total < LOG_CAP ? log_total : LOG_CAP;
+    for (unsigned k = 0; k < avail && k < 2u && i < 10; k++) {
+        unsigned idx = (log_head + LOG_CAP - 1u - k) % LOG_CAP;
+        const log_entry_t *e = &app_logs[idx];
+        unsigned sec = e->ms / 1000u;
+        tvui_set_line(&ui, i++, k == 0 ? e->color : TVUI_MUTED,
+                      "Log %02u:%02u %.54s", (sec / 60u) % 100u, sec % 60u, e->text);
+    }
+
+    if (ui.nlines != i) {
+        ui.nlines = i;
+        ui.laid_out = 0;
+        dirty = 1;
+    }
     tvui_set_label(&ui, B_SERVER, server_active ? "Stop server" : "Start server");
-    if (test_msg[0]) tvui_set_note(&ui, test_color, "%s", test_msg);
+    tvui_set_label(&ui, B_LOGS, "Logs");
+    tvui_set_label(&ui, B_HELP, "Quick help");
+
+    if (test_msg[0]) {
+        tvui_set_note(&ui, test_color, "%.65s", test_msg);
+    } else if (!my_ip) {
+        tvui_set_note(&ui, TVUI_YELLOW, "Connect LAN cable/Wi-Fi, or press Triangle for Help.");
+    } else {
+        tvui_set_note(&ui, TVUI_MUTED, "Tip: Square=Test | Logs(L)=History | Triangle=Help");
+    }
     if (ui.dirty) dirty = 1;
 }
 
 static void render_ui(void) {
-    loop_stage = "redraw: waiting for the last flip";
+    loop_stage = "redraw: waiting for flip";
     if (!first_fb) {
-        while (gcmGetFlipStatus() != 0) usleep(200);
+        for (int w = 0; w < 1000 && gcmGetFlipStatus() != 0; w++) usleep(200);
     }
     loop_stage = "redraw: drawing";
-    u32 *fb = fb_buf[cur_fb];
-    tvui_canvas_t c = {fb_fill, fb, fb_w, fb_h};
-    tvui_draw(&ui, &c);
+    if (shadow_fb && shown_fb[0] && shown_fb[1]) {
+        tvui_canvas_t c = {fb_fill, shadow_fb, fb_w, fb_h};
+        tvui_draw(&ui, &c);
+        blit_shadow_to_vram(cur_fb);
+    } else {
+        u32 *fb = fb_buf[cur_fb];
+        tvui_canvas_t c = {fb_fill, fb, fb_w, fb_h};
+        tvui_draw(&ui, &c);
+    }
 
     loop_stage = "redraw: flipping";
     gcmResetFlipStatus();
-    while (gcmSetFlip(gcm_ctx, cur_fb) != 0) usleep(200);
+    for (int w = 0; w < 1000 && gcmSetFlip(gcm_ctx, cur_fb) != 0; w++) usleep(200);
     rsxFlushBuffer(gcm_ctx);
     gcmSetWaitFlip(gcm_ctx);
 
@@ -410,9 +878,12 @@ static void render_ui(void) {
     renders++;
 }
 
-/* Shows the last picture again. The PS3 only shows its own menu (the PS button) and only feels alive while
- * the program keeps handing pictures to the TV; drawing just when something changed left the console looking
- * frozen. Never waits: if the last flip isn't done yet, it tries again on a later turn. */
+static void draw_now(void) {
+    if (!gcm_ctx || !fb_buf[0] || !fb_buf[1]) return;
+    update_panel();
+    render_ui();
+}
+
 static int present_again(void) {
     if (first_fb || gcmGetFlipStatus() != 0) return 0;
     gcmResetFlipStatus();
@@ -437,7 +908,7 @@ static void refresh_ip(void) {
             union net_ctl_info nm;
             memset(&nm, 0, sizeof(nm));
             my_mask = (netCtlGetInfo(NET_CTL_INFO_NETMASK, &nm) == 0 && inet_aton(nm.netmask, &a)) ? ntohl(a.s_addr) : 0;
-            if (strcmp(prev, ps3_ip) != 0) dirty = 1;
+            if (strcmp(prev, ps3_ip) != 0) { log_push(TVUI_CYAN, "LAN IP ready: %s:%d", ps3_ip, current_port); dirty = 1; }
             return;
         }
     }
@@ -457,6 +928,7 @@ static void load_config(void) {
     if (kf) {
         char k[64] = {0};
         if (fscanf(kf, "%63s", k) == 1 && strlen(k) >= 16) snprintf(api_key, sizeof(api_key), "%s", k);
+        secure_wipe(k, sizeof(k));
         fclose(kf);
     }
 }
@@ -466,9 +938,13 @@ static void save_config(void) {
     if (f) {
         fprintf(f, "%d\n", current_port);
         fclose(f);
-        snprintf(last_status, sizeof(last_status), "Saved port %d to HDD.", current_port);
+        snprintf(last_status, sizeof(last_status), "Saved port %d", current_port);
+        snprintf(test_msg, sizeof(test_msg), "Saved port %d to HDD.", current_port);
+        test_color = TVUI_GREEN;
     } else {
-        snprintf(last_status, sizeof(last_status), "Save failed.");
+        snprintf(last_status, sizeof(last_status), "Save failed");
+        snprintf(test_msg, sizeof(test_msg), "Could not save port to HDD.");
+        test_color = TVUI_RED;
     }
     dirty = 1;
 }
@@ -476,7 +952,7 @@ static void save_config(void) {
 static void stop_server(void) {
     if (server_fd >= 0) { close(server_fd); server_fd = -1; }
     server_active = 0;
-    snprintf(last_status, sizeof(last_status), "Server STOPPED.");
+    snprintf(last_status, sizeof(last_status), "Server paused");
     dirty = 1;
 }
 
@@ -484,7 +960,7 @@ static void start_server(void) {
     stop_server();
     refresh_ip();
     server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server_fd < 0) { snprintf(last_status, sizeof(last_status), "Socket error."); dirty = 1; return; }
+    if (server_fd < 0) { snprintf(last_status, sizeof(last_status), "Socket error"); dirty = 1; return; }
 
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -494,13 +970,13 @@ static void start_server(void) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(current_port);
+    addr.sin_port = htons((u16)current_port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(server_fd, 4) < 0) {
+    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(server_fd, 8) < 0) {
         close(server_fd);
         server_fd = -1;
-        snprintf(last_status, sizeof(last_status), "Bind failed on port %d.", current_port);
+        snprintf(last_status, sizeof(last_status), "Port %d busy", current_port);
         dirty = 1;
         return;
     }
@@ -530,18 +1006,10 @@ static void normalize_expr(char *expr) {
     *w = '\0';
 }
 
-/* Requests from the USB link (oracle/link.h) go through the same code as network ones,
- * with this in place of a socket: their reply is collected, then sent over the cable. */
 #define LINK_CLIENT (-100)
 static uint8_t link_out[BUF_SIZE + 2048];
 static size_t link_out_len;
 
-/* Ends a network connection without the console keeping it. The side that closes first holds the connection
- * (TIME_WAIT) for about a minute. Closing first after every reply, a burst of a few hundred requests left every
- * new request dropped unanswered for about a minute (most likely the PS3's small network memory full of those
- * connections). So after the reply the app waits briefly for the client to close its side (clients close once they
- * have read Content-Length bytes) and closes after it; with a client that keeps the connection open past
- * CLOSE_WAIT_MS it closes anyway, as before. [ps3-oracle 2026-12-08] */
 static void client_close(int fd) {
     if (fd == LINK_CLIENT) return;
     struct timeval start;
@@ -550,13 +1018,16 @@ static void client_close(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     char sink[256];
     while (elapsed_ms(&start) < CLOSE_WAIT_MS) {
-        int n = recv(fd, sink, sizeof(sink), 0);   /* > 0: leftover bytes; < 0: nothing yet (or an error) */
-        if (n == 0) break;                         /* the client closed: closing now keeps nothing here */
+        sysUtilCheckCallback();
+        int n = recv(fd, sink, sizeof(sink), 0);
+        if (n == 0) break;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
     }
-    close(fd);   /* a normal close either way: a reset could reach a client still reading */
+    close(fd);
 }
 
 static void send_all(int fd, const char *data, size_t len) {
+    if (!data || len == 0) return;
     if (fd == LINK_CLIENT) {
         if (len > sizeof(link_out) - link_out_len) len = sizeof(link_out) - link_out_len;
         memcpy(link_out + link_out_len, data, len);
@@ -574,52 +1045,70 @@ static void send_all(int fd, const char *data, size_t len) {
     }
 }
 
-/* PSL1GHT's printf has no C99 size formats: "%zu" comes out as the letters "zu" (a Content-Length a client
- * can't read, so it had to read until the app closed). Sizes go out as %lu with a cast. [ps3-oracle 2026-12-08] */
+/* Fast coalesced HTTP sender: sends header + small body in 1 TCP packet (no Nagle split). */
+static void send_http_packet(int client, const char *hdr, size_t hlen, const void *body, size_t blen) {
+    if (client != LINK_CLIENT && hlen + blen <= 2048u) {
+        char pkt[2048];
+        memcpy(pkt, hdr, hlen);
+        if (blen > 0 && body) memcpy(pkt + hlen, body, blen);
+        send_all(client, pkt, hlen + blen);
+        return;
+    }
+    send_all(client, hdr, hlen);
+    if (blen > 0 && body) send_all(client, (const char *)body, blen);
+}
+
+static size_t clamp_sn(int n, size_t cap) {
+    if (n <= 0) return 0;
+    return (size_t)n >= cap ? cap - 1 : (size_t)n;
+}
+
+static int last_http_status = 200;
+
 static void send_json(int client, int status, const char *body) {
-    char header[320];
+    last_http_status = status;
+    char header[384];
     const char *st = (status == 200) ? "OK" :
                      (status == 401) ? "Unauthorized" :
                      (status == 403) ? "Forbidden" :
                      (status == 404) ? "Not Found" :
                      (status == 411) ? "Length Required" :
                      (status == 413) ? "Payload Too Large" :
-                     (status == 429) ? "Too Many Requests" : "Bad Request";
+                     (status == 429) ? "Too Many Requests" :
+                     (status == 500) ? "Internal Server Error" : "Bad Request";
     size_t blen = strlen(body);
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "Cache-Control: no-store\r\n"
-        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
-        status, st, (unsigned long)blen);
-    if (hlen > 0) send_all(client, header, (size_t)hlen);
-    send_all(client, body, blen);
+    int h = snprintf(header, sizeof(header),
+                     "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
+                     "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                     status, st, (unsigned long)blen);
+    send_http_packet(client, header, clamp_sn(h, sizeof(header)), body, blen);
 }
 
 static void send_html(int client, const uint8_t *html, size_t blen) {
-    char header[600];
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
-        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "connect-src 'self'; frame-ancestors 'none'\r\n"
-        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
-        (unsigned long)blen);
-    if (hlen > 0) send_all(client, header, (size_t)hlen);
-    send_all(client, (const char *)html, blen);
+    char header[640];
+    int h = snprintf(header, sizeof(header),
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
+                     "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
+                     "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                     "connect-src 'self'; frame-ancestors 'none'\r\n"
+                     "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                     (unsigned long)blen);
+    send_http_packet(client, header, clamp_sn(h, sizeof(header)), html, blen);
 }
 
 static void send_reply(int client, const oracle_reply_t *r) {
-    char header[320];
+    char header[384];
     const char *st = (r->status == 200) ? "OK" : (r->status == 404) ? "Not Found" : "Bad Request";
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
-        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
-        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
-        r->status, st, r->ctype, (unsigned long)r->len);
-    if (hlen > 0) send_all(client, header, (size_t)hlen);
-    send_all(client, (const char *)r->body, r->len);
+    int h = snprintf(header, sizeof(header),
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
+                     "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+                     "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                     r->status, st, r->ctype, (unsigned long)r->len);
+    send_http_packet(client, header, clamp_sn(h, sizeof(header)), r->body, r->len);
 }
 
 static int recv_http_request(int client, char *buf, size_t max_len) {
@@ -651,7 +1140,7 @@ static int recv_http_request(int client, char *buf, size_t max_len) {
                 } else if (!is_get) {
                     return -4;
                 }
-                if ((size_t)cl >= max_len || hdr_len + (size_t)cl >= max_len) return -2;
+                if (hdr_len >= max_len || (size_t)cl >= max_len - hdr_len) return -2;
                 expected_total = (int)(hdr_len + (size_t)cl);
             }
         }
@@ -659,7 +1148,210 @@ static int recv_http_request(int client, char *buf, size_t max_len) {
     }
     if (total == 0) return 0;
     if (expected_total < 0 || (int)total < expected_total) return -5;
+    if ((int)total > expected_total) {
+        total = (size_t)expected_total;
+        buf[total] = '\0';
+    }
     return (int)total;
+}
+
+/* ------------------------------------------- RSX GPU & PS2 BC HTTP endpoints */
+
+static void handle_rsx_info(int client) {
+    char resp[720];
+    snprintf(resp, sizeof(resp),
+             "{\"ready\":%s,\"hw_selftest_ok\":%s,\"fence_ping_us\":%u,"
+             "\"vram_mb\":%u,\"io_mb\":%u,\"core_mhz\":%u,\"mem_mhz\":%u,"
+             "\"width\":%d,\"height\":%d,\"pitch_bytes\":%d,\"pixel_format\":\"XRGB8888\","
+             "\"formats\":[\"A8R8G8B8\",\"D24S8\",\"W16Z16Y16X16_FLOAT\",\"W32Z32Y32X32_FLOAT\",\"DXT1\",\"DXT5\"],"
+             "\"read_only\":true,\"note\":\"PS3 RSX GPU; use --on x360 for 32-bit PPC CR0/carry\"}",
+             rsx_info.ready ? "true" : "false", rsx_info.hw_ok ? "true" : "false", (unsigned)rsx_info.ping_us,
+             (unsigned)rsx_info.vram_mb, (unsigned)rsx_info.io_mb,
+             (unsigned)rsx_info.core_mhz, (unsigned)rsx_info.mem_mhz,
+             rsx_info.width, rsx_info.height, rsx_info.pitch);
+    send_json(client, 200, resp);
+}
+
+static void handle_rsx_test(int client) {
+    int ok = rsx_selftest();
+    char resp[384];
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":%s,\"vram_mb\":%u,\"core_mhz\":%u,\"mem_mhz\":%u,\"fence_ping_us\":%u}",
+             ok ? "true" : "false", (unsigned)rsx_info.vram_mb,
+             (unsigned)rsx_info.core_mhz, (unsigned)rsx_info.mem_mhz, (unsigned)rsx_info.ping_us);
+    send_json(client, ok ? 200 : 500, resp);
+    snprintf(last_status, sizeof(last_status), "/rsx-test %s (%uus)", ok ? "OK" : "FAIL", (unsigned)rsx_info.ping_us);
+}
+
+static void handle_rsx_surface(int client, const char *body) {
+    char fmt[32] = {0};
+    uint64_t w = 0, h = 0, align = 128, swz = 0;
+    if (!json_get_str(body, "format", fmt, sizeof(fmt)) ||
+        !json_get_u64(body, "width", &w) || !json_get_u64(body, "height", &h) ||
+        w == 0 || h == 0 || w > 4096 || h > 4096) {
+        send_json(client, 400, "{\"error\":\"Requires format, width (1..4096), and height (1..4096)\"}");
+        return;
+    }
+    if (json_find_val(body, "align") && (!json_get_u64(body, "align", &align) || align == 0 || align > 4096)) {
+        send_json(client, 400, "{\"error\":\"align must be 1..4096\"}");
+        return;
+    }
+    if (json_find_val(body, "swizzled")) json_get_u64(body, "swizzled", &swz);
+    for (char *p = fmt; *p; p++) *p = (char)toupper((unsigned char)*p);
+
+    uint64_t pitch = 0, total = 0;
+    const char *kind = NULL;
+    if (strcmp(fmt, "A8R8G8B8") == 0) { kind = "color_unorm8"; pitch = w * 4; }
+    else if (strcmp(fmt, "D24S8") == 0) { kind = "depth_stencil"; pitch = w * 4; }
+    else if (strcmp(fmt, "R5G6B5") == 0 || strcmp(fmt, "A1R5G5B5") == 0) { kind = "color_16bit"; pitch = w * 2; }
+    else if (strcmp(fmt, "B8") == 0) { kind = "color_8bit"; pitch = w; }
+    else if (strcmp(fmt, "W16Z16Y16X16_FLOAT") == 0 || strcmp(fmt, "FP16") == 0) { kind = "color_fp16"; pitch = w * 8; }
+    else if (strcmp(fmt, "W32Z32Y32X32_FLOAT") == 0 || strcmp(fmt, "FP32") == 0) { kind = "color_fp32"; pitch = w * 16; }
+    else if (strcmp(fmt, "DXT1") == 0) {
+        kind = "bc1";
+        uint64_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+        pitch = bw * 8u;
+        total = pitch * bh;
+    } else if (strcmp(fmt, "DXT5") == 0) {
+        kind = "bc3";
+        uint64_t bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+        pitch = bw * 16u;
+        total = pitch * bh;
+    } else {
+        send_json(client, 400, "{\"error\":\"Unsupported RSX format (A8R8G8B8|D24S8|R5G6B5|A1R5G5B5|B8|FP16|FP32|DXT1|DXT5)\"}");
+        return;
+    }
+
+    if (total == 0) {
+        if (!swz) pitch = ((pitch + align - 1u) / align) * align;
+        total = pitch * h;
+    }
+    int pot_ok = ((w & (w - 1u)) == 0) && ((h & (h - 1u)) == 0);
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "{\"format\":\"%s\",\"kind\":\"%s\",\"width\":%" PRIu64 ",\"height\":%" PRIu64 ","
+             "\"swizzled\":%s,\"pot_valid\":%s,\"pitch_bytes\":%" PRIu64 ",\"total_bytes\":%" PRIu64 ","
+             "\"rsx_vram_mb\":%u,\"endian\":\"big\"}",
+             fmt, kind, w, h, swz ? "true" : "false", pot_ok ? "true" : "false", pitch, total, (unsigned)rsx_info.vram_mb);
+    send_json(client, 200, resp);
+    snprintf(last_status, sizeof(last_status), "/rsx-surface %s %" PRIu64 "x%" PRIu64, fmt, w, h);
+}
+
+static void handle_ps2_info(int client) {
+    char resp[1024], safe_sum[96], safe_mod[48];
+    json_escape_copy(safe_sum, sizeof(safe_sum), ps2_info.summary);
+    json_escape_copy(safe_mod, sizeof(safe_mod), ps2_info.model_code);
+    snprintf(resp, sizeof(resp),
+             "{\"probed\":%s,\"backwards_compatible_hw\":%s,\"has_ee_hw\":%s,\"has_gs_hw\":%s,"
+             "\"works_on_non_phat\":true,\"model\":\"%s\",\"bc_mode\":\"%s\",\"emu_hint\":\"%s\","
+             "\"ps2emu_flash_present\":%s,\"ps2_emu_present\":%s,\"ps2_gxemu_present\":%s,\"ps2_netemu_present\":%s,"
+             "\"ps2iso_dir_present\":%s,\"ps2_classics_placeholder_present\":%s,"
+             "\"summary\":\"%s\",\"mips_ee_live_exec\":\"Not assessed\","
+             "\"note\":\"GS sizing and ELF/IRX/BIN.ENC checks work on all PS3s (BC Phat, Slim, Super Slim). Non-phat models run PS2 via ps2_netemu software; physical MIPS R5900 silicon requires a real PS2 (FreeMCBoot mass0:/GARLIC_PS2/)\"}",
+             ps2_info.probed ? "true" : "false",
+             ps2_info.has_ps2_hw ? "true" : "false",
+             ps2_info.has_ee_hw ? "true" : "false",
+             ps2_info.has_gs_hw ? "true" : "false",
+             safe_mod, ps2_info.bc_mode, ps2_info.emu_hint,
+             ps2_info.has_ps2emu_dir ? "true" : "false",
+             ps2_info.has_ps2_emu ? "true" : "false",
+             ps2_info.has_ps2_gxemu ? "true" : "false",
+             ps2_info.has_ps2_netemu ? "true" : "false",
+             ps2_info.has_ps2iso_dir ? "true" : "false",
+             ps2_info.has_ps2_classics ? "true" : "false", safe_sum);
+    send_json(client, 200, resp);
+}
+
+/* Read-only PS2 EE .ELF / IOP .IRX header & BC capability check (never executes untrusted bytes). */
+static void handle_ps2_check(int client, const char *body) {
+    char gs_fmt[24] = {0};
+    if (json_get_str(body, "gs_format", gs_fmt, sizeof(gs_fmt))) {
+        uint64_t w = 0, h = 0;
+        if (!json_get_u64(body, "width", &w) || !json_get_u64(body, "height", &h) ||
+            w == 0 || h == 0 || w > 2048 || h > 2048) {
+            send_json(client, 400, "{\"error\":\"PS2 GS sizing needs width & height in 1..2048\"}");
+            return;
+        }
+        for (char *p = gs_fmt; *p; p++) *p = (char)toupper((unsigned char)*p);
+        uint64_t bpp_num = 0, bpp_den = 1;
+        if (strcmp(gs_fmt, "PSMCT32") == 0 || strcmp(gs_fmt, "PSMCT24") == 0 || strcmp(gs_fmt, "PSMZ32") == 0 || strcmp(gs_fmt, "PSMZ24") == 0) { bpp_num = 4; }
+        else if (strcmp(gs_fmt, "PSMCT16") == 0 || strcmp(gs_fmt, "PSMCT16S") == 0 || strcmp(gs_fmt, "PSMZ16") == 0 || strcmp(gs_fmt, "PSMZ16S") == 0) { bpp_num = 2; }
+        else if (strcmp(gs_fmt, "PSMT8") == 0) { bpp_num = 1; }
+        else if (strcmp(gs_fmt, "PSMT4") == 0) { bpp_num = 1; bpp_den = 2; }
+        else {
+            send_json(client, 400, "{\"error\":\"Unsupported PS2 GS format (PSMCT32|PSMCT24|PSMCT16|PSMCT16S|PSMT8|PSMT4|PSMZ32|PSMZ24|PSMZ16|PSMZ16S)\"}");
+            return;
+        }
+        uint64_t bytes = (w * h * bpp_num + bpp_den - 1u) / bpp_den;
+        uint64_t gs_blocks = (bytes + 255u) / 256u; /* 256-byte GS VRAM block */
+        uint64_t gs_pages = (bytes + 8191u) / 8192u; /* 8 KiB GS VRAM page */
+        uint64_t gs_fbw = (w + 63u) / 64u;           /* GS FBW register (64-pixel units) */
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "{\"gs_format\":\"%s\",\"width\":%" PRIu64 ",\"height\":%" PRIu64 ","
+                 "\"bytes\":%" PRIu64 ",\"gs_fbw_64px\":%" PRIu64 ",\"gs_blocks_256b\":%" PRIu64 ",\"gs_pages_8kb\":%" PRIu64 ","
+                 "\"fits_4mb_gs_vram\":%s,\"backwards_compatible_hw\":%s,\"has_gs_hw\":%s,"
+                 "\"bc_mode\":\"%s\",\"hardware_status\":\"Not assessed\"}",
+                 gs_fmt, w, h, bytes, gs_fbw, gs_blocks, gs_pages,
+                 bytes <= (4u * 1024u * 1024u) ? "true" : "false",
+                 ps2_info.has_ps2_hw ? "true" : "false", ps2_info.has_gs_hw ? "true" : "false", ps2_info.bc_mode);
+        send_json(client, 200, resp);
+        snprintf(last_status, sizeof(last_status), "/ps2-check %s %" PRIu64 "x%" PRIu64, gs_fmt, w, h);
+        return;
+    }
+    char hex[256] = {0};
+    if (!json_get_str(body, "header_hex", hex, sizeof(hex))) {
+        handle_ps2_info(client);
+        return;
+    }
+    uint8_t raw[64];
+    memset(raw, 0, sizeof(raw));
+    int nb = parse_hex_any(hex, raw, sizeof(raw));
+    if (nb < 4) {
+        send_json(client, 400, "{\"error\":\"Provide at least 4 bytes (8 hex chars) in header_hex\"}");
+        return;
+    }
+    const char *kind = "unknown";
+    const char *cpu_hint = "unknown";
+    int valid = 0;
+    uint16_t e_type = 0;
+    uint32_t entry = 0;
+    if (nb >= 28 && raw[0] == 0x7F && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'F') {
+        uint8_t cls = raw[4], end = raw[5];
+        e_type = (uint16_t)raw[16] | ((uint16_t)raw[17] << 8);
+        uint16_t mach = (uint16_t)raw[18] | ((uint16_t)raw[19] << 8);
+        entry = (uint32_t)raw[24] | ((uint32_t)raw[25] << 8) | ((uint32_t)raw[26] << 16) | ((uint32_t)raw[27] << 24);
+        if (cls == 1 && end == 1 && mach == 8) {
+            if (e_type == 0xFF80u || e_type == 0xFF81u) {
+                kind = "ps2_iop_irx";
+                cpu_hint = "MIPS R3000A (IOP)";
+                valid = 1;
+            } else if (e_type == 0x0002u) {
+                kind = "ps2_ee_elf32_le";
+                cpu_hint = "MIPS R5900 (EE)";
+                valid = 1;
+            } else {
+                kind = "ps2_mips_elf32_other";
+                cpu_hint = "MIPS ELF32 LE";
+                valid = 1;
+            }
+        } else {
+            kind = "non_ps2_elf";
+        }
+    } else if (raw[0] == 'P' && raw[1] == 'S' && raw[2] == '2' && raw[3] == 0) {
+        kind = "ps2_classics_bin_enc";
+        cpu_hint = "ps2_netemu (encrypted)";
+        valid = 1;
+    }
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "{\"kind\":\"%s\",\"cpu\":\"%s\",\"valid\":%s,\"e_type\":\"0x%04x\",\"entry\":\"0x%08" PRIx32 "\","
+             "\"works_on_non_phat\":true,\"backwards_compatible_hw\":%s,\"bc_mode\":\"%s\","
+             "\"hardware_status\":\"Not assessed\"}",
+             kind, cpu_hint, valid ? "true" : "false", (unsigned)e_type, entry,
+             ps2_info.has_ps2_hw ? "true" : "false", ps2_info.bc_mode);
+    send_json(client, 200, resp);
+    snprintf(last_status, sizeof(last_status), "/ps2-check %s", kind);
 }
 
 static void handle_ppc_op(int client, const char *body) {
@@ -672,7 +1364,7 @@ static void handle_ppc_op(int client, const char *body) {
     if (strcmp(op, "rlwinm") == 0) {
         uint64_t ra64 = 0, sh = 0, mb = 0, me = 0;
         if (!json_get_u64(body, "ra", &ra64) || !json_get_u64(body, "sh", &sh) ||
-            !json_get_u64(body, "mb", &mb)   || !json_get_u64(body, "me", &me) ||
+            !json_get_u64(body, "mb", &mb) || !json_get_u64(body, "me", &me) ||
             sh > 31 || mb > 31 || me > 31) {
             send_json(client, 400, "{\"error\":\"rlwinm requires ra and sh,mb,me in 0..31\"}");
             return;
@@ -680,30 +1372,35 @@ static void handle_ppc_op(int client, const char *body) {
         uint32_t m_hi = 0xFFFFFFFFu >> (uint32_t)mb;
         uint32_t m_lo = 0xFFFFFFFFu << (uint32_t)(31 - me);
         uint32_t mask = (mb <= me) ? (m_hi & m_lo) : (m_hi | m_lo);
-        uint64_t a_in = (uint64_t)(uint32_t)ra64, sh_in = sh, mask_in = (uint64_t)mask;
+        uint64_t mask64 = (mb <= me) ? (uint64_t)mask : (0xFFFFFFFF00000000ULL | (uint64_t)mask);
+        uint64_t a_in = (uint64_t)(uint32_t)ra64, sh_in = sh;
         uint64_t r_rot = 0, res = 0;
         uint32_t cr = 0;
-
         __asm__ volatile (
-            "rlwnm %0, %3, %4, 0, 31\n\t"
-            "and.  %1, %0, %5\n\t"
-            "mfcr  %2\n\t"
-            : "=&r"(r_rot), "=&r"(res), "=r"(cr)
-            : "r"(a_in), "r"(sh_in), "r"(mask_in)
+            "rlwnm %0, %1, %2, 0, 31\n\t"
+            : "=&r"(r_rot)
+            : "r"(a_in), "r"(sh_in)
+        );
+        uint64_t dup64 = ((uint64_t)(uint32_t)r_rot << 32) | (uint64_t)(uint32_t)r_rot;
+        __asm__ volatile (
+            "and. %0, %2, %3\n\t"
+            "mfcr %1\n\t"
+            : "=&r"(res), "=r"(cr)
+            : "r"(dup64), "r"(mask64)
             : "cr0"
         );
-
         uint32_t r32 = (uint32_t)res;
         int32_t s32 = (int32_t)r32;
         uint32_t cr0_64 = (cr >> 28) & 0xFu;
         uint32_t cr0_32 = (s32 < 0 ? 8u : (s32 > 0 ? 4u : 2u)) | (cr0_64 & 1u);
         snprintf(resp, sizeof(resp),
-            "{\"op\":\"rlwinm\",\"result_u32\":%" PRIu32 ",\"result_hex\":\"0x%08" PRIx32 "\","
-            "\"mask_hex\":\"0x%08" PRIx32 "\",\"cr0_64\":%" PRIu32 ",\"cr0_32\":%" PRIu32 "}",
-            r32, r32, mask, cr0_64, cr0_32);
+                 "{\"op\":\"rlwinm\",\"result_u32\":%" PRIu32 ",\"result_hex\":\"0x%08" PRIx32 "\","
+                 "\"result_u64\":%" PRIu64 ",\"result_u64_hex\":\"0x%016" PRIx64 "\","
+                 "\"mask_hex\":\"0x%08" PRIx32 "\",\"mask64_hex\":\"0x%016" PRIx64 "\","
+                 "\"cr0_64\":%" PRIu32 ",\"cr0_32\":%" PRIu32 "}",
+                 r32, r32, res, res, mask, mask64, cr0_64, cr0_32);
         send_json(client, 200, resp);
         snprintf(last_status, sizeof(last_status), "/ppc-op rlwinm -> 0x%08" PRIx32, r32);
-
     } else if (strcmp(op, "cntlzw") == 0) {
         uint64_t ra64 = 0;
         if (!json_get_u64(body, "ra", &ra64)) { send_json(client, 400, "{\"error\":\"cntlzw requires ra\"}"); return; }
@@ -712,7 +1409,6 @@ static void handle_ppc_op(int client, const char *body) {
         snprintf(resp, sizeof(resp), "{\"op\":\"cntlzw\",\"result\":%" PRIu32 ",\"cr0\":%" PRIu32 "}", res, (cr >> 28) & 0xFu);
         send_json(client, 200, resp);
         snprintf(last_status, sizeof(last_status), "/ppc-op cntlzw -> %" PRIu32, res);
-
     } else if (strcmp(op, "cntlzd") == 0) {
         uint64_t ra64 = 0, res = 0;
         if (!json_get_u64(body, "ra", &ra64)) { send_json(client, 400, "{\"error\":\"cntlzd requires ra\"}"); return; }
@@ -721,7 +1417,6 @@ static void handle_ppc_op(int client, const char *body) {
         snprintf(resp, sizeof(resp), "{\"op\":\"cntlzd\",\"result\":%" PRIu64 ",\"cr0\":%" PRIu32 "}", res, (cr >> 28) & 0xFu);
         send_json(client, 200, resp);
         snprintf(last_status, sizeof(last_status), "/ppc-op cntlzd -> %" PRIu64, res);
-
     } else if (strcmp(op, "addc") == 0) {
         uint64_t ra64 = 0, rb64 = 0;
         if (!json_get_u64(body, "ra", &ra64) || !json_get_u64(body, "rb", &rb64)) {
@@ -738,13 +1433,12 @@ static void handle_ppc_op(int client, const char *body) {
         uint32_t carry_64 = (uint32_t)((xer >> 29) & 1u);
         uint32_t carry_32 = (uint32_t)(((uint64_t)(uint32_t)ra64 + (uint64_t)(uint32_t)rb64) >> 32);
         snprintf(resp, sizeof(resp),
-            "{\"op\":\"addc\",\"result_u64\":%" PRIu64 ",\"result_u64_hex\":\"0x%016" PRIx64 "\","
-            "\"result_u32\":%" PRIu32 ",\"result_u32_hex\":\"0x%08" PRIx32 "\","
-            "\"carry_64\":%" PRIu32 ",\"carry_32\":%" PRIu32 ",\"cr0_64\":%" PRIu32 ",\"xer_hex\":\"0x%08" PRIx32 "\"}",
-            res, res, r32, r32, carry_64, carry_32, (cr >> 28) & 0xFu, (uint32_t)xer);
+                 "{\"op\":\"addc\",\"result_u64\":%" PRIu64 ",\"result_u64_hex\":\"0x%016" PRIx64 "\","
+                 "\"result_u32\":%" PRIu32 ",\"result_u32_hex\":\"0x%08" PRIx32 "\","
+                 "\"carry_64\":%" PRIu32 ",\"carry_32\":%" PRIu32 ",\"cr0_64\":%" PRIu32 ",\"xer_hex\":\"0x%08" PRIx32 "\"}",
+                 res, res, r32, r32, carry_64, carry_32, (cr >> 28) & 0xFu, (uint32_t)xer);
         send_json(client, 200, resp);
         snprintf(last_status, sizeof(last_status), "/ppc-op addc -> ca64=%" PRIu32 " ca32=%" PRIu32, carry_64, carry_32);
-
     } else {
         send_json(client, 400, "{\"error\":\"Unsupported op (use rlwinm, cntlzw, cntlzd, or addc)\"}");
     }
@@ -764,7 +1458,7 @@ static void handle_ppc_fpu(int client, const char *body) {
 
     __asm__ volatile ("mffs %0" : "=f"(saved_fpscr_d));
     memcpy(&saved_u64, &saved_fpscr_d, 8);
-    clean_u64 = saved_u64 & 0x07ULL; /* rounding mode and NI only: exception enables (0xF8) stay off */
+    clean_u64 = saved_u64 & 0x07ULL;
     memcpy(&clean_fpscr_d, &clean_u64, 8);
 
     if (strcmp(op, "fmadd") == 0 || strcmp(op, "fmadds") == 0 || strcmp(op, "fmsub") == 0) {
@@ -775,56 +1469,31 @@ static void handle_ppc_fpu(int client, const char *body) {
         if (strcmp(op, "fmadd") == 0) {
             formula = "(a * b) + c";
             __asm__ volatile (
-                "mtfsf 0xff, %5\n\t"
-                "fmadd %0, %2, %3, %4\n\t"
-                "mffs  %1\n\t"
-                "mtfsf 0xff, %6\n\t"
-                : "=&f"(res), "=&f"(fpscr_d)
-                : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d)
-            );
+                "mtfsf 0xff, %5\n\tfmadd %0, %2, %3, %4\n\tmffs %1\n\tmtfsf 0xff, %6\n\t"
+                : "=&f"(res), "=&f"(fpscr_d) : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d));
         } else if (strcmp(op, "fmadds") == 0) {
             formula = "f32((a * b) + c)";
             __asm__ volatile (
-                "mtfsf  0xff, %5\n\t"
-                "fmadds %0, %2, %3, %4\n\t"
-                "mffs   %1\n\t"
-                "mtfsf  0xff, %6\n\t"
-                : "=&f"(res), "=&f"(fpscr_d)
-                : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d)
-            );
+                "mtfsf 0xff, %5\n\tfmadds %0, %2, %3, %4\n\tmffs %1\n\tmtfsf 0xff, %6\n\t"
+                : "=&f"(res), "=&f"(fpscr_d) : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d));
         } else {
             formula = "(a * b) - c";
             __asm__ volatile (
-                "mtfsf 0xff, %5\n\t"
-                "fmsub %0, %2, %3, %4\n\t"
-                "mffs  %1\n\t"
-                "mtfsf 0xff, %6\n\t"
-                : "=&f"(res), "=&f"(fpscr_d)
-                : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d)
-            );
+                "mtfsf 0xff, %5\n\tfmsub %0, %2, %3, %4\n\tmffs %1\n\tmtfsf 0xff, %6\n\t"
+                : "=&f"(res), "=&f"(fpscr_d) : "f"(a), "f"(b), "f"(c), "f"(clean_fpscr_d), "f"(saved_fpscr_d));
         }
     } else if (strcmp(op, "fres") == 0) {
         if (!json_get_f64(body, "a", &a)) { send_json(client, 400, "{\"error\":\"fres requires a\"}"); return; }
         formula = "~1.0 / a (f32 est)";
         __asm__ volatile (
-            "mtfsf 0xff, %3\n\t"
-            "fres  %0, %2\n\t"
-            "mffs  %1\n\t"
-            "mtfsf 0xff, %4\n\t"
-            : "=&f"(res), "=&f"(fpscr_d)
-            : "f"(a), "f"(clean_fpscr_d), "f"(saved_fpscr_d)
-        );
+            "mtfsf 0xff, %3\n\tfres %0, %2\n\tmffs %1\n\tmtfsf 0xff, %4\n\t"
+            : "=&f"(res), "=&f"(fpscr_d) : "f"(a), "f"(clean_fpscr_d), "f"(saved_fpscr_d));
     } else if (strcmp(op, "frsqrte") == 0) {
         if (!json_get_f64(body, "a", &a)) { send_json(client, 400, "{\"error\":\"frsqrte requires a\"}"); return; }
         formula = "~1.0 / sqrt(a) (f64 est)";
         __asm__ volatile (
-            "mtfsf   0xff, %3\n\t"
-            "frsqrte %0, %2\n\t"
-            "mffs    %1\n\t"
-            "mtfsf   0xff, %4\n\t"
-            : "=&f"(res), "=&f"(fpscr_d)
-            : "f"(a), "f"(clean_fpscr_d), "f"(saved_fpscr_d)
-        );
+            "mtfsf 0xff, %3\n\tfrsqrte %0, %2\n\tmffs %1\n\tmtfsf 0xff, %4\n\t"
+            : "=&f"(res), "=&f"(fpscr_d) : "f"(a), "f"(clean_fpscr_d), "f"(saved_fpscr_d));
     } else {
         send_json(client, 400, "{\"error\":\"Unsupported FPU op (use fmadd, fmadds, fmsub, fres, or frsqrte)\"}");
         return;
@@ -839,10 +1508,10 @@ static void handle_ppc_fpu(int client, const char *body) {
     uint32_t fpscr = (uint32_t)fpscr_u64;
 
     snprintf(resp, sizeof(resp),
-        "{\"op\":\"%s\",\"formula\":\"%s\",\"result_f64\":\"%.17g\","
-        "\"result_f64_hex\":\"0x%016" PRIx64 "\",\"result_f32\":\"%.9g\","
-        "\"result_f32_hex\":\"0x%08" PRIx32 "\",\"fpscr_hex\":\"0x%08" PRIx32 "\",\"fprf\":%" PRIu32 "}",
-        op, formula, res, r64_bits, r32, r32_bits, fpscr, (fpscr >> 12) & 0x1Fu);
+             "{\"op\":\"%s\",\"formula\":\"%s\",\"result_f64\":\"%.17g\","
+             "\"result_f64_hex\":\"0x%016" PRIx64 "\",\"result_f32\":\"%.9g\","
+             "\"result_f32_hex\":\"0x%08" PRIx32 "\",\"fpscr_hex\":\"0x%08" PRIx32 "\",\"fprf\":%" PRIu32 "}",
+             op, formula, res, r64_bits, r32, r32_bits, fpscr, (fpscr >> 12) & 0x1Fu);
     send_json(client, 200, resp);
     snprintf(last_status, sizeof(last_status), "/ppc-fpu %s -> %.8g", op, res);
 }
@@ -907,12 +1576,12 @@ static void handle_ppc_vmx(int client, const char *body) {
 
     char resp[512];
     snprintf(resp, sizeof(resp),
-        "{\"op\":\"%s\",\"formula\":\"%s\",\"endian\":\"big\",\"result_hex\":\"%s\","
-        "\"lanes_u32\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
-        "\"lanes_f32\":[\"%.9g\",\"%.9g\",\"%.9g\",\"%.9g\"]}",
-        op, formula, hex_out,
-        res.u32[0], res.u32[1], res.u32[2], res.u32[3],
-        res.f32[0], res.f32[1], res.f32[2], res.f32[3]);
+             "{\"op\":\"%s\",\"formula\":\"%s\",\"endian\":\"big\",\"result_hex\":\"%s\","
+             "\"lanes_u32\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
+             "\"lanes_f32\":[\"%.9g\",\"%.9g\",\"%.9g\",\"%.9g\"]}",
+             op, formula, hex_out,
+             res.u32[0], res.u32[1], res.u32[2], res.u32[3],
+             res.f32[0], res.f32[1], res.f32[2], res.f32[3]);
     send_json(client, 200, resp);
     snprintf(last_status, sizeof(last_status), "/ppc-vmx %s OK", op);
 }
@@ -941,6 +1610,11 @@ static void handle_be_struct(int client, const char *body) {
         }
     }
 
+    if (need > MAX_STRUCT_BYTES) {
+        send_json(client, 400, "{\"error\":\"Struct format exceeds 128-byte limit\"}");
+        return;
+    }
+
     uint8_t raw[MAX_STRUCT_BYTES];
     int nbytes = parse_hex_any(hex, raw, sizeof(raw));
     if (nbytes < 0 || (size_t)nbytes != need) {
@@ -952,35 +1626,40 @@ static void handle_be_struct(int client, const char *body) {
 
     char resp[1536];
     int pos = snprintf(resp, sizeof(resp), "{\"endian\":\"big\",\"bytes\":%lu,\"values\":[", (unsigned long)need);
+    if (pos < 0 || (size_t)pos >= sizeof(resp) - 8) { send_json(client, 400, "{\"error\":\"Response buffer exceeded\"}"); return; }
     size_t off = 0;
     int first = 1;
 
     for (const char *p = fp; *p; p++) {
         if (*p == 'x') { off += 1; continue; }
-        if (pos < 0 || (size_t)pos >= sizeof(resp) - 64) { send_json(client, 400, "{\"error\":\"Response buffer exceeded\"}"); return; }
+        if ((size_t)pos >= sizeof(resp) - 48) { send_json(client, 400, "{\"error\":\"Response buffer exceeded\"}"); return; }
         if (!first) resp[pos++] = ',';
         first = 0;
 
+        size_t rem = sizeof(resp) - (size_t)pos;
+        int w = 0;
         switch (*p) {
-            case 'b': { int8_t v; memcpy(&v, raw + off, 1); off += 1; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRId8, v); break; }
-            case 'B': { uint8_t v; memcpy(&v, raw + off, 1); off += 1; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRIu8, v); break; }
-            case 'h': { int16_t v; memcpy(&v, raw + off, 2); off += 2; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRId16, v); break; }
-            case 'H': { uint16_t v; memcpy(&v, raw + off, 2); off += 2; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRIu16, v); break; }
-            case 'i': { int32_t v; memcpy(&v, raw + off, 4); off += 4; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRId32, v); break; }
-            case 'I': { uint32_t v; memcpy(&v, raw + off, 4); off += 4; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRIu32, v); break; }
-            case 'q': { int64_t v; memcpy(&v, raw + off, 8); off += 8; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRId64, v); break; }
-            case 'Q': { uint64_t v; memcpy(&v, raw + off, 8); off += 8; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%" PRIu64, v); break; }
-            case 'f': { float v; memcpy(&v, raw + off, 4); off += 4; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "\"%.9g\"", v); break; }
-            case 'd': { double v; memcpy(&v, raw + off, 8); off += 8; pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "\"%.17g\"", v); break; }
+            case 'b': { int8_t v; memcpy(&v, raw + off, 1); off += 1; w = snprintf(resp + pos, rem, "%" PRId8, v); break; }
+            case 'B': { uint8_t v; memcpy(&v, raw + off, 1); off += 1; w = snprintf(resp + pos, rem, "%" PRIu8, v); break; }
+            case 'h': { int16_t v; memcpy(&v, raw + off, 2); off += 2; w = snprintf(resp + pos, rem, "%" PRId16, v); break; }
+            case 'H': { uint16_t v; memcpy(&v, raw + off, 2); off += 2; w = snprintf(resp + pos, rem, "%" PRIu16, v); break; }
+            case 'i': { int32_t v; memcpy(&v, raw + off, 4); off += 4; w = snprintf(resp + pos, rem, "%" PRId32, v); break; }
+            case 'I': { uint32_t v; memcpy(&v, raw + off, 4); off += 4; w = snprintf(resp + pos, rem, "%" PRIu32, v); break; }
+            case 'q': { int64_t v; memcpy(&v, raw + off, 8); off += 8; w = snprintf(resp + pos, rem, "%" PRId64, v); break; }
+            case 'Q': { uint64_t v; memcpy(&v, raw + off, 8); off += 8; w = snprintf(resp + pos, rem, "%" PRIu64, v); break; }
+            case 'f': { float v; memcpy(&v, raw + off, 4); off += 4; w = snprintf(resp + pos, rem, "\"%.9g\"", v); break; }
+            case 'd': { double v; memcpy(&v, raw + off, 8); off += 8; w = snprintf(resp + pos, rem, "\"%.17g\"", v); break; }
             default: break;
         }
+        if (w < 0 || (size_t)w >= rem - 4) { send_json(client, 400, "{\"error\":\"Response buffer exceeded\"}"); return; }
+        pos += w;
     }
     snprintf(resp + pos, sizeof(resp) - (size_t)pos, "]}");
     send_json(client, 200, resp);
     snprintf(last_status, sizeof(last_status), "/be-struct %luB OK", (unsigned long)need);
 }
 
-static int net_served = 0; /* set when poll_network took a connection */
+static int net_served = 0;
 static void process_request(int client, char *buf, int n, uint32_t peer_ip);
 
 static void poll_network(void) {
@@ -991,39 +1670,42 @@ static void poll_network(void) {
     int client = accept(server_fd, (struct sockaddr *)&peer, &peer_len);
     if (client < 0) return;
     net_served = 1;
+    last_net_ms = oracle_now_ms();
 
     int blk = 0;
     setsockopt(client, SOL_SOCKET, SO_NBIO, &blk, sizeof(blk));
+#ifdef TCP_NODELAY
+    int nd = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+#endif
     struct timeval tv = { .tv_sec = 0, .tv_usec = CHUNK_TIMEOUT_MS * 1000 };
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     if (!oracle_peer_allowed(ntohl(peer.sin_addr.s_addr), my_ip, my_mask)) {
-        blocked_count++; dirty = 1; client_close(client); return;
+        blocked_count++; log_push(TVUI_YELLOW, "Blocked non-LAN peer"); dirty = 1; client_close(client); return;
     }
 
     static char buf[BUF_SIZE];
-    loop_stage = "network: reading a request";
+    loop_stage = "network: reading";
     int n = recv_http_request(client, buf, sizeof(buf));
     if (n == -2) { send_json(client, 413, "{\"error\":\"Request too large\"}"); client_close(client); return; }
     if (n == -3) { send_json(client, 400, "{\"error\":\"Invalid Content-Length or chunked unsupported\"}"); client_close(client); return; }
     if (n == -4) { send_json(client, 411, "{\"error\":\"Content-Length header required\"}"); client_close(client); return; }
     if (n == -5) { send_json(client, 400, "{\"error\":\"Incomplete HTTP request body or timeout\"}"); client_close(client); return; }
     if (n <= 0) { client_close(client); return; }
-    loop_stage = "network: answering a request";
+    loop_stage = "network: answering";
     process_request(client, buf, n, ntohl(peer.sin_addr.s_addr));
 }
 
-/* One whole request in buf (n bytes, NUL-terminated), from the network or the USB link. */
 static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
-
     char *hdr_end = strstr(buf, "\r\n\r\n");
     if (!hdr_end) { send_json(client, 400, "{\"error\":\"Malformed HTTP\"}"); client_close(client); return; }
     *hdr_end = '\0';
     char *body = hdr_end + 4;
 
     if (!oracle_check_request(buf)) {
-        blocked_count++; dirty = 1;
+        blocked_count++; log_push(TVUI_YELLOW, "Blocked bad Host/Origin (403)"); dirty = 1;
         send_json(client, 403, "{\"error\":\"Open the console by its IP address; requests from other sites are refused\"}");
         client_close(client);
         return;
@@ -1037,21 +1719,25 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
             return;
         }
     }
+    if (strncmp(buf, "HEAD / ", 7) == 0) {
+        send_html(client, NULL, 0);
+        client_close(client);
+        return;
+    }
     if (strncmp(buf, "GET /favicon.ico ", 17) == 0) {
-        const char *nc = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-        send_all(client, nc, strlen(nc));
+        static const char nc[] = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        send_all(client, nc, sizeof(nc) - 1);
         client_close(client);
         return;
     }
 
     char got_key[72] = {0};
-    struct timeval tnow;
-    gettimeofday(&tnow, NULL);
-    uint32_t now_ms = (uint32_t)((uint64_t)tnow.tv_sec * 1000u + (uint64_t)tnow.tv_usec / 1000u);
+    uint32_t now_ms = oracle_now_ms();
     get_header_value(buf, "X-API-Key", got_key, sizeof(got_key));
     int auth = oracle_auth(peer_ip, got_key, api_key, now_ms);
+    secure_wipe(got_key, sizeof(got_key));
     if (auth != ORACLE_AUTH_OK) {
-        blocked_count++; dirty = 1;
+        blocked_count++; log_push(TVUI_YELLOW, auth == ORACLE_AUTH_LOCKED ? "Auth lockout (429)" : "Rejected bad API key (401)"); dirty = 1;
         if (auth == ORACLE_AUTH_LOCKED)
             send_json(client, 429, "{\"error\":\"Too many wrong keys from this address; try again later\"}");
         else
@@ -1060,23 +1746,66 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
         return;
     }
 
+    last_net_ms = now_ms;
+
     if (strncmp(buf, "GET /api/status ", 16) == 0) {
-        char st_resp[768];
+        char st_resp[1536], safe_model[112], safe_status[128];
+        json_escape_copy(safe_model, sizeof(safe_model), oracle_model());
+        json_escape_copy(safe_status, sizeof(safe_status), last_status);
         snprintf(st_resp, sizeof(st_resp),
-            "{\"ip\":\"%s\",\"port\":%d,\"running\":%s,\"requests\":%d,\"blocked\":%d,"
-            "\"endian\":\"big\",\"arch\":\"Cell PPU64 + VMX\",\"model\":\"%s\",\"last_status\":\"%s\","
-            "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u,\"sweep_masks\":true}}",
-            ps3_ip, current_port, server_active ? "true" : "false",
-            req_count, blocked_count, oracle_model(), last_status, oracle_target, oracle_table_hash, oracle_num_ops);
+                 "{\"build\":\"" BUILD_STAMP "\",\"ip\":\"%s\",\"port\":%d,\"running\":%s,\"requests\":%d,\"blocked\":%d,"
+                 "\"endian\":\"big\",\"arch\":\"Cell PPU64 + VMX + RSX\",\"mode_bits\":64,\"cache_line_bytes\":128,\"model\":\"%s\",\"last_status\":\"%s\","
+                 "\"rsx\":{\"ready\":%s,\"hw_selftest_ok\":%s,\"fence_ping_us\":%u,\"vram_mb\":%u,\"core_mhz\":%u,\"mem_mhz\":%u,\"width\":%d,\"height\":%d},"
+                 "\"ps2\":{\"backwards_compatible_hw\":%s,\"has_ee_hw\":%s,\"has_gs_hw\":%s,\"bc_mode\":\"%s\",\"emu_hint\":\"%s\",\"ps2emu_flash_present\":%s,\"ps2_netemu_present\":%s},"
+                 "\"oracle\":{\"target\":\"%s\",\"hash\":\"%s\",\"ops\":%u,\"sweep_masks\":true}}",
+                 ps3_ip, current_port, server_active ? "true" : "false",
+                 req_count, blocked_count, safe_model, safe_status,
+                 rsx_info.ready ? "true" : "false", rsx_info.hw_ok ? "true" : "false", (unsigned)rsx_info.ping_us,
+                 (unsigned)rsx_info.vram_mb, (unsigned)rsx_info.core_mhz, (unsigned)rsx_info.mem_mhz, rsx_info.width, rsx_info.height,
+                 ps2_info.has_ps2_hw ? "true" : "false", ps2_info.has_ee_hw ? "true" : "false",
+                 ps2_info.has_gs_hw ? "true" : "false", ps2_info.bc_mode, ps2_info.emu_hint,
+                 ps2_info.has_ps2emu_dir ? "true" : "false", ps2_info.has_ps2_netemu ? "true" : "false",
+                 oracle_target, oracle_table_hash, oracle_num_ops);
         send_json(client, 200, st_resp);
+        client_close(client);
+        return;
+    }
+    if (strncmp(buf, "GET /api/rsx ", 13) == 0) {
+        handle_rsx_info(client);
+        client_close(client);
+        return;
+    }
+    if (strncmp(buf, "GET /api/ps2 ", 13) == 0) {
+        handle_ps2_info(client);
+        client_close(client);
+        return;
+    }
+    if (strncmp(buf, "GET /api/logs ", 14) == 0) {
+        static char lresp[4096];
+        int lp = snprintf(lresp, sizeof(lresp), "{\"total\":%u,\"capacity\":%u,\"entries\":[", log_total, (unsigned)LOG_CAP);
+        unsigned avail = log_total < LOG_CAP ? log_total : LOG_CAP;
+        int first_e = 1;
+        for (unsigned k = 0; k < avail && lp > 0 && (size_t)lp < sizeof(lresp) - 128; k++) {
+            unsigned idx = (log_head + LOG_CAP - 1u - k) % LOG_CAP;
+            const log_entry_t *e = &app_logs[idx];
+            char esc[LOG_TEXT_LEN * 2];
+            json_escape_copy(esc, sizeof(esc), e->text);
+            size_t rem = sizeof(lresp) - (size_t)lp;
+            int w = snprintf(lresp + lp, rem, "%s{\"ms\":%u,\"msg\":\"%s\"}", first_e ? "" : ",", (unsigned)e->ms, esc);
+            if (w < 0 || (size_t)w >= rem - 4) break;
+            lp += w;
+            first_e = 0;
+        }
+        if (lp < 0 || (size_t)lp >= sizeof(lresp) - 3) lp = (int)sizeof(lresp) - 3;
+        memcpy(lresp + lp, "]}", 3);
+        send_json(client, 200, lresp);
         client_close(client);
         return;
     }
 
     req_count++;
     dirty = 1;
-    char status_before[sizeof(last_status)];
-    memcpy(status_before, last_status, sizeof(last_status));
+    last_http_status = 200;
     oracle_last_call[0] = '\0';
     {
         oracle_reply_t orr;
@@ -1094,15 +1823,20 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
                 }
             }
             snprintf(last_status, sizeof(last_status), "oracle %s -> %d", pathtxt, orr.status);
-            /* The list lists instruction calls; GET /ops and /ops-list are the PC checking what's here. */
             if (strncmp(buf, "GET ", 4) != 0) recent_push(oracle_last_call[0] ? oracle_last_call : pathtxt, orr.status);
             client_close(client);
             return;
         }
     }
-    char expr[MAX_EXPR] = {0}, expected[MAX_EXPR] = {0}, hex[32] = {0}, resp[512];
 
-    if (strncmp(buf, "POST /solve ", 12) == 0 && json_get_str(body, "expression", expr, sizeof(expr))) {
+    char expr[MAX_EXPR] = {0}, expected[MAX_EXPR] = {0}, hex[32] = {0}, resp[512];
+    if (strncmp(buf, "POST /rsx-test ", 15) == 0) {
+        handle_rsx_test(client);
+    } else if (strncmp(buf, "POST /rsx-surface ", 18) == 0) {
+        handle_rsx_surface(client, body);
+    } else if (strncmp(buf, "POST /ps2-check ", 16) == 0) {
+        handle_ps2_check(client, body);
+    } else if (strncmp(buf, "POST /solve ", 12) == 0 && json_get_str(body, "expression", expr, sizeof(expr))) {
         if (!valid_math_expr(expr)) {
             send_json(client, 400, "{\"error\":\"Invalid expression or nesting > 16\"}");
         } else {
@@ -1134,8 +1868,8 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
                 double scale = fmax(fabs(lhs), fabs(rhs));
                 int ok = (diff <= 1e-9 * scale) || (diff <= 1e-12);
                 snprintf(resp, sizeof(resp),
-                    "{\"is_correct\":%s,\"computed_numeric\":\"%.15g\",\"difference\":\"%.15g\"}",
-                    ok ? "true" : "false", lhs, lhs - rhs);
+                         "{\"is_correct\":%s,\"computed_numeric\":\"%.15g\",\"difference\":\"%.15g\"}",
+                         ok ? "true" : "false", lhs, lhs - rhs);
                 send_json(client, 200, resp);
                 snprintf(last_status, sizeof(last_status), "/verify -> %s", ok ? "TRUE" : "FALSE");
             }
@@ -1147,16 +1881,16 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
             uint32_t u32; int32_t i32; float f32;
             memcpy(&u32, raw, 4); memcpy(&i32, raw, 4); memcpy(&f32, raw, 4);
             snprintf(resp, sizeof(resp),
-                "{\"bytes\":4,\"endian\":\"big\",\"uint32\":%" PRIu32 ",\"int32\":%" PRId32 ",\"float32\":\"%.9g\"}",
-                u32, i32, f32);
+                     "{\"bytes\":4,\"endian\":\"big\",\"uint32\":%" PRIu32 ",\"int32\":%" PRId32 ",\"float32\":\"%.9g\"}",
+                     u32, i32, f32);
             send_json(client, 200, resp);
             snprintf(last_status, sizeof(last_status), "/be-decode 4B -> %" PRIu32, u32);
         } else if (nbytes == 8) {
             uint64_t u64; int64_t i64; double f64;
             memcpy(&u64, raw, 8); memcpy(&i64, raw, 8); memcpy(&f64, raw, 8);
             snprintf(resp, sizeof(resp),
-                "{\"bytes\":8,\"endian\":\"big\",\"uint64\":%" PRIu64 ",\"int64\":%" PRId64 ",\"float64\":\"%.17g\"}",
-                u64, i64, f64);
+                     "{\"bytes\":8,\"endian\":\"big\",\"uint64\":%" PRIu64 ",\"int64\":%" PRId64 ",\"float64\":\"%.17g\"}",
+                     u64, i64, f64);
             send_json(client, 200, resp);
             snprintf(last_status, sizeof(last_status), "/be-decode 8B OK");
         } else {
@@ -1173,14 +1907,15 @@ static void process_request(int client, char *buf, int n, uint32_t peer_ip) {
     } else {
         send_json(client, 404, "{\"error\":\"Unknown endpoint or oversized field\"}");
     }
-    if (strcmp(status_before, last_status) != 0) recent_push(last_status, 200);
-    else {
-        /* Nothing new to say means the request was refused (bad field, bad expression, unknown path). */
+
+    if (last_http_status == 200) {
+        recent_push(last_status, 200);
+    } else {
         char what[25] = {0};
         const char *pth = strchr(buf, ' ');
         for (int k = 0; pth && pth[k + 1] && pth[k + 1] != ' ' && k < 24; k++)
             what[k] = isalnum((unsigned char)pth[k + 1]) || strchr("/-_", pth[k + 1]) ? pth[k + 1] : '?';
-        recent_push(what, 400);
+        recent_push(what[0] ? what : "req", last_http_status);
     }
     client_close(client);
 }
@@ -1197,21 +1932,27 @@ static int link_write(const uint8_t *p, size_t n) {
     return pl2303_write(p, n);
 }
 
-/* Answers every whole request that has arrived on one link (cable or Bluetooth adapter). */
 static void serve_link(link_t *l, size_t (*rd)(uint8_t *, size_t)) {
     uint8_t buf[512];
     size_t n;
     while ((n = rd(buf, sizeof(buf))) > 0) {
-        if (!server_active) continue; /* "Stop server" stops the links too: requests are dropped unanswered */
+        if (!server_active) continue;
         size_t off = 0;
         while (off < n) {
             size_t used = 0;
             int ready = link_feed(l, buf + off, n - off, &used);
+            if (used == 0 && !ready) break;
             off += used;
             if (!ready) continue;
             link_out_len = 0;
-            call_via = l == &lk ? "USB cable" : "BT adapter";
-            process_request(LINK_CLIENT, (char *)l->req, (int)l->req_len, 0); /* 0: not a network address */
+            if (l->req_len >= BUF_SIZE) {
+                send_json(LINK_CLIENT, 413, "{\"error\":\"Request too large\"}");
+                link_reply(l, link_out, link_out_len, NULL, 0);
+                continue;
+            }
+            l->req[l->req_len] = '\0';
+            call_via = (l == &lk) ? "USB" : "BT";
+            process_request(LINK_CLIENT, (char *)l->req, (int)l->req_len, 0);
             link_reply(l, link_out, link_out_len, NULL, 0);
             call_via = "network";
         }
@@ -1232,26 +1973,94 @@ static void link_poll(void) {
 /* ------------------------------------------------------------------ input */
 
 #define PAD_PORTS 7
-#define KB_PORTS  4
-#define MICE      2
+#define KB_PORTS 4
+#define MICE 2
 
 static void do_action(int id) {
     switch (id) {
-    case B_SERVER: if (server_active) stop_server(); else start_server(); break;
-    case B_PORT_DOWN: if (current_port > 1024) { current_port--; if (server_active) start_server(); } break;
-    case B_PORT_UP: if (current_port < 65535) { current_port++; if (server_active) start_server(); } break;
-    case B_SAVE: save_config(); break;
-    case B_SELFTEST: {
-        int ok = oracle_selftest(test_msg, sizeof(test_msg));
-        test_color = ok ? TVUI_GREEN : TVUI_RED;
-        break;
-    }
-    case B_SPEED:
-        oracle_speedtest(test_msg, sizeof(test_msg));
-        test_color = TVUI_CYAN;
-        break;
-    case B_EXIT: app_running = 0; break;
-    default: break;
+        case B_SERVER:
+            help_mode = 0; log_mode = 0;
+            if (server_active) {
+                stop_server();
+                snprintf(test_msg, sizeof(test_msg), "Server paused. Select 'Start server' to resume.");
+                test_color = TVUI_YELLOW;
+                log_push(TVUI_YELLOW, "Server paused by user");
+            } else {
+                start_server();
+                snprintf(test_msg, sizeof(test_msg), server_active ? "Server running and ready." : "Could not bind port.");
+                test_color = server_active ? TVUI_GREEN : TVUI_RED;
+                log_push(test_color, server_active ? "Server resumed on :%d" : "Bind failed on :%d", current_port);
+            }
+            break;
+        case B_PORT_DOWN:
+            help_mode = 0; log_mode = 0;
+            if (current_port > 1024) {
+                current_port--;
+                if (server_active) start_server();
+                log_push(TVUI_CYAN, "Port changed to %d", current_port);
+            }
+            break;
+        case B_PORT_UP:
+            help_mode = 0; log_mode = 0;
+            if (current_port < 65535) {
+                current_port++;
+                if (server_active) start_server();
+                log_push(TVUI_CYAN, "Port changed to %d", current_port);
+            }
+            break;
+        case B_SAVE:
+            help_mode = 0; log_mode = 0;
+            save_config();
+            log_push(test_color, "%.60s", test_msg);
+            break;
+        case B_SELFTEST: {
+            help_mode = 0; log_mode = 0;
+            snprintf(test_msg, sizeof(test_msg), "Running Cell PPU + RSX self-test...");
+            test_color = TVUI_YELLOW;
+            draw_now();
+            int cpu_ok = oracle_selftest(test_msg, sizeof(test_msg));
+            int gpu_ok = rsx_selftest();
+            if (cpu_ok && gpu_ok) {
+                snprintf(test_msg, sizeof(test_msg), "PPU + RSX passed (%uMB VRAM, %uus fence).",
+                         (unsigned)rsx_info.vram_mb, (unsigned)rsx_info.ping_us);
+                test_color = TVUI_GREEN;
+            } else if (!gpu_ok && cpu_ok) {
+                snprintf(test_msg, sizeof(test_msg), "PPU passed; RSX scratch VRAM check failed.");
+                test_color = TVUI_YELLOW;
+            } else {
+                test_color = TVUI_RED;
+            }
+            log_push(test_color, "%.60s", test_msg);
+            break;
+        }
+        case B_SPEED:
+            help_mode = 0; log_mode = 0;
+            snprintf(test_msg, sizeof(test_msg), "Running Cell PPU speed test (please wait)...");
+            test_color = TVUI_YELLOW;
+            draw_now();
+            oracle_speedtest(test_msg, sizeof(test_msg));
+            test_color = TVUI_CYAN;
+            log_push(TVUI_CYAN, "%.60s", test_msg);
+            break;
+        case B_LOGS:
+            help_mode = 0;
+            log_mode = !log_mode;
+            log_scroll = 0;
+            break;
+        case B_HELP:
+            log_mode = 0;
+            help_mode = !help_mode;
+            break;
+        case B_EXIT:
+            help_mode = 0; log_mode = 0;
+            stop_server();
+            snprintf(test_msg, sizeof(test_msg), "Returning to XMB...");
+            test_color = TVUI_YELLOW;
+            draw_now();
+            app_running = 0;
+            break;
+        default:
+            break;
     }
     dirty = 1;
 }
@@ -1259,69 +2068,100 @@ static void do_action(int id) {
 static int got_input;
 
 static void key_event(int key) {
-    if (key) { got_input = 1; do_action(tvui_key(&ui, key)); }
+    if (!key) return;
+    got_input = 1;
+    if (log_mode && (key == '-' || key == '+')) {
+        log_scroll += (key == '-') ? 4 : -4;
+        ui.dirty = 1;
+        dirty = 1;
+        return;
+    }
+    if (key == TVUI_KEY_ESC && ui.armed < 0) {
+        if (log_mode || help_mode) {
+            log_mode = 0;
+            help_mode = 0;
+            ui.dirty = 1;
+            dirty = 1;
+            return;
+        }
+        if (test_msg[0]) {
+            test_msg[0] = '\0';
+            ui.dirty = 1;
+            dirty = 1;
+            return;
+        }
+    }
+    do_action(tvui_key(&ui, key));
 }
 
-/* Gamepads: D-pad moves, Cross presses, Circle cancels, Start = Exit, L1/R1 = port. */
+/* Gamepads: D-pad/Stick moves, Cross selects, Circle backs, Sq=Test, Tri=Help, L1/R1=Focus (Scroll in Logs). */
 static void poll_pads(void) {
     static u32 old_btn[PAD_PORTS];
+    static int pad_ready[PAD_PORTS];
     padInfo info;
     padData d;
     if (menu_closed) {
-        /* Back from the PS button menu: forget what was held before it and drop what queued during it. */
         menu_closed = 0;
         memset(old_btn, 0, sizeof(old_btn));
+        memset(pad_ready, 0, sizeof(pad_ready));
         for (int p = 0; p < PAD_PORTS; p++) ioPadClearBuf((u32)p);
         dirty = 1;
     }
     memset(&info, 0, sizeof(info));
-    s32 rc = ioPadGetInfo(&info);
-    {   /* diagnostic trace: the controller state whenever it changes */
-        static char last[48] = "";
-        char now_txt[48];
-        int max_t = (info.max < PAD_PORTS) ? (int)info.max : PAD_PORTS;
-        int n = snprintf(now_txt, sizeof(now_txt), "rc %d info %u st ", (int)rc, (unsigned)info.info);
-        for (int p = 0; p < max_t && n < (int)sizeof(now_txt) - 2; p++) now_txt[n++] = (char)('0' + (info.status[p] & 7));
-        now_txt[n] = 0;
-        if (strcmp(now_txt, last) != 0) { trace("controllers: %s", now_txt); snprintf(last, sizeof(last), "%s", now_txt); }
-    }
-    if (rc != 0) return;
+    if (ioPadGetInfo(&info) != 0) return;
     int max_p = (info.max < PAD_PORTS) ? (int)info.max : PAD_PORTS;
     for (int p = 0; p < max_p; p++) {
-        if (!info.status[p]) { old_btn[p] = 0; continue; }
-        memset(&d, 0, sizeof(d));
-        s32 drc = ioPadGetData(p, &d);
-        if (drc != 0) {
-            static int traced_fail = 0;
-            if (traced_fail < 10) { trace("controller %d: reading failed, rc %d", p + 1, (int)drc); traced_fail++; }
+        if (!info.status[p]) {
+            old_btn[p] = 0;
+            pad_ready[p] = 0;
             continue;
         }
-        if (d.len <= 0) continue;
-        u32 btn = (u32)d.BTN_LEFT | (u32)d.BTN_RIGHT << 1 | (u32)d.BTN_UP << 2 | (u32)d.BTN_DOWN << 3 |
-                  (u32)d.BTN_CROSS << 4 | (u32)d.BTN_CIRCLE << 5 | (u32)d.BTN_START << 6 |
-                  (u32)d.BTN_L1 << 7 | (u32)d.BTN_R1 << 8;
+        memset(&d, 0, sizeof(d));
+        if (ioPadGetData(p, &d) != 0 || d.len <= 0) continue;
+        int has_ana = (d.len >= 8) && ((d.ANA_L_H | d.ANA_L_V | d.ANA_R_H | d.ANA_R_V) != 0);
+        int left  = d.BTN_LEFT  || (has_ana && d.ANA_L_H < 64);
+        int right = d.BTN_RIGHT || (has_ana && d.ANA_L_H > 192);
+        int up    = d.BTN_UP    || (has_ana && d.ANA_L_V < 64);
+        int down  = d.BTN_DOWN  || (has_ana && d.ANA_L_V > 192);
+        u32 btn = (u32)!!left |
+                  ((u32)!!right << 1) |
+                  ((u32)!!up << 2) |
+                  ((u32)!!down << 3) |
+                  ((u32)!!d.BTN_CROSS << 4) |
+                  ((u32)!!d.BTN_CIRCLE << 5) |
+                  ((u32)!!d.BTN_SQUARE << 6) |
+                  ((u32)!!d.BTN_TRIANGLE << 7) |
+                  ((u32)!!d.BTN_L1 << 8) |
+                  ((u32)!!d.BTN_R1 << 9);
+        if (!pad_ready[p]) {
+            old_btn[p] = btn;
+            pad_ready[p] = 1;
+            continue;
+        }
         u32 pressed = btn & ~old_btn[p];
         old_btn[p] = btn;
         if (!pressed) continue;
-        static int traced_presses = 0;
-        if (traced_presses < 40) { trace("controller %d: buttons 0x%03x pressed", p + 1, pressed); traced_presses++; }
         tvui_seen(&ui, TVUI_DEV_PAD);
-        static const int map[] = {TVUI_KEY_LEFT, TVUI_KEY_RIGHT, TVUI_KEY_UP, TVUI_KEY_DOWN,
-                                  TVUI_KEY_ENTER, TVUI_KEY_ESC, 'q', '-', '+'};
-        for (int k = 0; k < 9; k++) if (pressed & (1u << k)) key_event(map[k]);
+        const int map[] = {
+            TVUI_KEY_LEFT, TVUI_KEY_RIGHT, TVUI_KEY_UP, TVUI_KEY_DOWN,
+            TVUI_KEY_ENTER, TVUI_KEY_ESC, 't', 'h',
+            log_mode ? '-' : TVUI_KEY_LEFT, log_mode ? '+' : TVUI_KEY_RIGHT
+        };
+        for (int k = 0; k < 10; k++) {
+            if (pressed & (1u << k)) key_event(map[k]);
+        }
     }
 }
 
 static void init_keyboards(void) {
     ioKbInit(KB_PORTS);
     for (int i = 0; i < KB_PORTS; i++) {
-        ioKbSetCodeType(i, KB_CODETYPE_RAW);     /* USB usage codes, as on the 360 */
-        ioKbSetReadMode(i, KB_RMODE_INPUTCHAR);  /* only new presses (with auto-repeat) */
+        ioKbSetCodeType(i, KB_CODETYPE_RAW);
+        ioKbSetReadMode(i, KB_RMODE_INPUTCHAR);
     }
 }
 
 /* ---------------------------------------------------- Bluetooth link (btlink.h) */
-
 
 static void bt_set_leds(void *ctx, uint8_t leds) {
     (void)ctx;
@@ -1344,11 +2184,13 @@ static size_t bt_handle(void *ctx, const uint8_t *req, size_t len, uint8_t *out,
     (void)ctx;
     static char text[BT_MAX_MSG + 1];
     if (!server_active) return bt_error(out, cap, BT_ERR_OFF, "server stopped on the PS3");
-    size_t tl = len - 1 < BT_MAX_MSG ? len - 1 : BT_MAX_MSG;
+    if (len == 0) return bt_error(out, cap, BT_ERR_REQ, "empty request");
+    size_t tl = (len - 1) < BT_MAX_MSG ? (len - 1) : BT_MAX_MSG;
     memcpy(text, req + 1, tl);
     text[tl] = '\0';
     if (req[0] == BT_CMD_HELLO) {
         int a = oracle_auth(0xFE000000u | (uint32_t)bt_port, text, api_key, oracle_now_ms());
+        secure_wipe(text, tl);
         bt_session = a == ORACLE_AUTH_OK;
         if (a == ORACLE_AUTH_LOCKED) { blocked_count++; return bt_error(out, cap, BT_ERR_LOCKED, "too many wrong keys"); }
         if (!bt_session) { blocked_count++; return bt_error(out, cap, BT_ERR_AUTH, "wrong key"); }
@@ -1360,38 +2202,38 @@ static size_t bt_handle(void *ctx, const uint8_t *req, size_t len, uint8_t *out,
     bt_requests++;
     dirty = 1;
     switch (req[0]) {
-    case BT_CMD_EXEC:
-    case BT_CMD_SWEEP:
-    case BT_CMD_BATCH: {
-        oracle_last_call[0] = '\0';
-        size_t got = req[0] == BT_CMD_EXEC    ? oracle_exec_compact(text, out, cap)
-                     : req[0] == BT_CMD_SWEEP ? oracle_sweep_compact(text, out, cap)
-                                              : oracle_batch_compact(req + 1, len - 1, out, cap);
-        snprintf(last_status, sizeof(last_status), "Bluetooth %s",
-                 req[0] == BT_CMD_EXEC ? "exec" : req[0] == BT_CMD_SWEEP ? "sweep" : "batch");
-        call_via = "Bluetooth";
-        recent_push(oracle_last_call[0] ? oracle_last_call : last_status, got && out[0] == 0 ? 200 : 400);
-        call_via = "network";
-        return got;
-    }
-    case BT_CMD_SOLVE: {
-        if (tl >= MAX_EXPR || !valid_math_expr(text)) return bt_error(out, cap, BT_ERR_REQ, "invalid expression");
-        normalize_expr(text);
-        int err = 0;
-        double val = te_interp(text, &err);
-        if (err || isnan(val) || isinf(val)) return bt_error(out, cap, BT_ERR_REQ, "parse error or non-finite result");
-        uint64_t bits;
-        memcpy(&bits, &val, 8);
-        out[0] = BT_OK;
-        for (int i = 0; i < 8; i++) out[1 + i] = (uint8_t)(bits >> (56 - 8 * i));
-        snprintf(last_status, sizeof(last_status), "Bluetooth solve -> %.10g", val);
-        call_via = "Bluetooth";
-        recent_push(last_status, 200);
-        call_via = "network";
-        return 9;
-    }
-    default:
-        return bt_error(out, cap, BT_ERR_REQ, "unknown command");
+        case BT_CMD_EXEC:
+        case BT_CMD_SWEEP:
+        case BT_CMD_BATCH: {
+            oracle_last_call[0] = '\0';
+            size_t got = req[0] == BT_CMD_EXEC ? oracle_exec_compact(text, out, cap)
+                       : req[0] == BT_CMD_SWEEP ? oracle_sweep_compact(text, out, cap)
+                       : oracle_batch_compact(req + 1, len - 1, out, cap);
+            snprintf(last_status, sizeof(last_status), "BT %s",
+                     req[0] == BT_CMD_EXEC ? "exec" : req[0] == BT_CMD_SWEEP ? "sweep" : "batch");
+            call_via = "BT";
+            recent_push(oracle_last_call[0] ? oracle_last_call : last_status, got && out[0] == 0 ? 200 : 400);
+            call_via = "network";
+            return got;
+        }
+        case BT_CMD_SOLVE: {
+            if (tl >= MAX_EXPR || !valid_math_expr(text)) return bt_error(out, cap, BT_ERR_REQ, "invalid expression");
+            normalize_expr(text);
+            int err = 0;
+            double val = te_interp(text, &err);
+            if (err || isnan(val) || isinf(val)) return bt_error(out, cap, BT_ERR_REQ, "parse error or non-finite result");
+            uint64_t bits;
+            memcpy(&bits, &val, 8);
+            out[0] = BT_OK;
+            for (int i = 0; i < 8; i++) out[1 + i] = (uint8_t)(bits >> (56 - 8 * i));
+            snprintf(last_status, sizeof(last_status), "BT solve -> %.10g", val);
+            call_via = "BT";
+            recent_push(last_status, 200);
+            call_via = "network";
+            return 9;
+        }
+        default:
+            return bt_error(out, cap, BT_ERR_REQ, "unknown command");
     }
 }
 
@@ -1414,7 +2256,7 @@ static void poll_keyboards(void) {
             if (i == bt_port) bt_drop();
             continue;
         }
-        if (!configured[i]) {  /* a keyboard plugged in after start-up */
+        if (!configured[i]) {
             ioKbSetCodeType(i, KB_CODETYPE_RAW);
             ioKbSetReadMode(i, KB_RMODE_INPUTCHAR);
             configured[i] = 1;
@@ -1424,7 +2266,6 @@ static void poll_keyboards(void) {
         u8 mods = (u8)(d.mkey._KbMkeyU.mkeys & 0xFF);
         int n = d.nb_keycode < MAX_KEYCODES ? d.nb_keycode : MAX_KEYCODES;
         if (i == bt_port) {
-            /* The link's keyboard: whole reports (packet mode), never shown to the TV panel. */
             u8 keys[MAX_KEYCODES];
             int nk = 0;
             for (int k = 0; k < n; k++)
@@ -1437,17 +2278,16 @@ static void poll_keyboards(void) {
             u16 code = d.keycode[k];
             if (code == 0) continue;
             if ((code & KB_RAWDAT) && (code & 0xFF) == BT_MAGIC_KEY && mods == 0xFF && bt_port < 0) {
-                /* F24 with all eight modifiers: the PC's Bluetooth link announcing itself. */
                 bt_drop();
                 bt_port = i;
                 ioKbSetReadMode(i, KB_RMODE_PACKET);
-                snprintf(last_status, sizeof(last_status), "Bluetooth link on keyboard %d", i + 1);
+                snprintf(last_status, sizeof(last_status), "BT link on KB %d", i + 1);
                 break;
             }
             tvui_seen(&ui, TVUI_DEV_KB);
             int key;
             if (code & KB_RAWDAT) key = tvui_from_hid((u8)(code & 0xFF), shift);
-            else {  /* ASCII, if the system ignored the raw setting */
+            else {
                 int ch = code & 0xFF;
                 key = (ch == '\r' || ch == '\n') ? TVUI_KEY_ENTER : ch == 27 ? TVUI_KEY_ESC : ch == '\t' ? TVUI_KEY_TAB : ch;
             }
@@ -1475,11 +2315,9 @@ static void poll_mice(void) {
     }
 }
 
-/* Diagnostic trace, USRDIR/boot.log (read from the PC through webMAN): each startup step is written before
- * it runs, and a watchdog thread notes where the main loop is if it stops moving. lv2 file calls with an
- * fsync, because after a hard freeze the PS3 is switched off at the button and cached writes are lost. */
+/* Lightweight diagnostic trace: writes startup milestones + actual stalls only (no 5s fsync spam). */
 #define BOOTLOG_PATH "/dev_hdd0/game/" APP_ID_STR "/USRDIR/boot.log"
-#define TRACE_LINES 400
+#define TRACE_LINES 120
 static volatile int trace_left = TRACE_LINES;
 static void trace(const char *fmt, ...) {
     if (trace_left <= 0) return;
@@ -1500,140 +2338,143 @@ static void trace(const char *fmt, ...) {
     sysLv2FsFsync(fd);
     sysLv2FsClose(fd);
 }
-static void boot_step(const char *what) { trace("%s", what); }
 
 static volatile int watchdog_run = 1;
 static void watchdog(void *arg) {
     (void)arg;
     u32 last = loop_turns;
-    int still = 0, beats = 0;
+    int still = 0;
     while (watchdog_run) {
         usleep(500000);
         u32 now = loop_turns;
         if (now == last) {
-            if (++still == 4) trace("STUCK for 2 s in: %s (loop turn %u, %u redraws)", loop_stage, now, renders);
-            else if (still == 20) trace("still stuck after 10 s in: %s", loop_stage);
+            if (++still == 6) trace("STUCK 3s in: %s (turn %u, %u redraws)", loop_stage, now, renders);
+            else if (still == 20) trace("STUCK 10s in: %s", loop_stage);
         } else {
-            if (still >= 4) trace("moving again after %d.%d s", still / 2, (still % 2) * 5);
+            if (still >= 6) trace("resumed after %d.%ds", still / 2, (still % 2) * 5);
             still = 0;
         }
         last = now;
-        if (++beats % 10 == 0 && beats <= 240)    /* every 5 s for the first 2 minutes */
-            trace("alive %d s: loop turn %u, %u redraws, %u repeats, now in: %s", beats / 2, now, renders, presents,
-                  loop_stage);
     }
     sysThreadExit(0);
 }
 
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
-    boot_step("start");
+    boot_ms = oracle_now_ms();
+    trace("start v2.23.0");
+
     sys_ppu_thread_t watchdog_id;
     int watchdog_on = sysThreadCreate(&watchdog_id, watchdog, NULL, 1500, 0x4000, THREAD_JOINABLE,
                                       (char *)"oracle watchdog") == 0;
     sysUtilRegisterCallback(0, sysutil_cb, NULL);
-    boot_step("sysmodule net");
     sysModuleLoad(SYSMODULE_NET);
     sysModuleLoad(SYSMODULE_NETCTL);
 
-    boot_step("video");
-    if (init_video() != 0) return 1;
-    boot_step("pads");
+    if (init_video() != 0) {
+        trace("init_video failed");
+        watchdog_run = 0;
+        if (watchdog_on) { u64 ret; sysThreadJoin(watchdog_id, &ret); }
+        return 1;
+    }
+    rsx_selftest();
+    detect_ps2_bc_hardware();
+    trace("rsx %dx%d %uMB ok=%d %uus | %s", rsx_info.width, rsx_info.height,
+          (unsigned)rsx_info.vram_mb, rsx_info.hw_ok, (unsigned)rsx_info.ping_us, ps2_info.bc_mode);
+
     ioPadInit(PAD_PORTS);
-    boot_step("keyboards");
     init_keyboards();
-    boot_step("mice");
     ioMouseInit(MICE);
-    boot_step("bt_drop");
-    bt_drop(); /* Bluetooth link: waits for a keyboard to announce itself */
-    /* USB link: optional; without the cable nothing changes. */
-    boot_step("link_init");
+    bt_drop();
     link_init(&lk, link_write, link_req, sizeof(link_req) - 1, link_reply_buf, sizeof(link_reply_buf));
     link_init(&bk, bta_write, bt_req, sizeof(bt_req) - 1, bt_reply_buf, sizeof(bt_reply_buf));
-    boot_step("usb module + usbInit");
     int usb_up = sysModuleLoad(SYSMODULE_USB) == 0 && usbInit() == 0;
-    boot_step("pl2303 cable");
     link_on = usb_up && pl2303_start(LINK_BAUD) == 0;
-    boot_step("usb bluetooth");
-    bt_on = usb_up && btusb_start() == 0; /* USB Bluetooth adapter: optional, like the cable */
-    boot_step("netInitialize");
+    bt_on = usb_up && btusb_start() == 0;
+
     netInitialize();
-    boot_step("netCtlInit");
     netCtlInit();
-    boot_step("refresh_ip");
     refresh_ip();
-    boot_step("load_config");
     load_config();
 
-    boot_step("tvui");
-    tvui_init(&ui, "PS3 instruction oracle");
-    ui.help = "Move: D-pad/arrows   Press: Cross/Enter   Cancel: Circle/Esc";
+    log_push(TVUI_CYAN, "RSX %dx%d %uMB %u/%uMHz fence=%uus (%s)",
+             rsx_info.width, rsx_info.height, (unsigned)rsx_info.vram_mb,
+             (unsigned)rsx_info.core_mhz, (unsigned)rsx_info.mem_mhz,
+             (unsigned)rsx_info.ping_us, rsx_info.hw_ok ? "OK" : "CHK");
+    log_push(ps2_info.has_ps2_hw ? TVUI_GREEN : (ps2_info.has_ps2_netemu ? TVUI_CYAN : TVUI_MUTED), "%s", ps2_info.summary);
+
+    tvui_init(&ui, "PS3 Instruction Oracle (Cell + RSX)");
+    ui.help = "D-pad/Stick: Move | X: Select | O: Back | Sq: Test | Tri: Help";
     tvui_add_button(&ui, "Stop server", 's', 0);
     tvui_add_button(&ui, "Port -", '-', 0);
     tvui_add_button(&ui, "Port +", '+', 0);
     tvui_add_button(&ui, "Save port", 'p', 0);
     tvui_add_button(&ui, "Self-test", 't', 0);
     tvui_add_button(&ui, "Speed test", 'm', 0);
+    tvui_add_button(&ui, "Logs", 'l', 0);
+    tvui_add_button(&ui, "Quick help", 'h', 0);
     tvui_add_button(&ui, "Exit", 'q', 1);
-    boot_step("start_server");
     start_server();
 
-    boot_step("main loop");
     int ip_tick = 0;
     uint32_t last_render = 0, last_input = 0, last_present = 0;
     while (app_running) {
         loop_turns++;
-        loop_stage = "system callback";
+        loop_stage = "sysutil";
         sysUtilCheckCallback();
-        /* Serve every connection that is waiting (up to 16) before drawing or sleeping. */
+
         int served = 0;
-        for (int k = 0; k < 16; k++) {
+        uint32_t net_t0 = oracle_now_ms();
+        for (int k = 0; k < 24; k++) {
             net_served = 0;
             loop_stage = "network";
             poll_network();
             if (!net_served) break;
             served++;
+            if ((uint32_t)(oracle_now_ms() - net_t0) >= 100u) break;
         }
 
-        loop_stage = "usb cable link";
+        loop_stage = "links";
         link_poll();
-        loop_stage = "bluetooth link";
         btlink_tick(&bt, oracle_now_ms());
+
         got_input = 0;
-        loop_stage = "pads";
+        loop_stage = "input";
         poll_pads();
-        loop_stage = "keyboards";
         poll_keyboards();
-        loop_stage = "mice";
         poll_mice();
         uint32_t now = oracle_now_ms();
         if (got_input) last_input = now;
 
-        loop_stage = "address refresh";
-        if (++ip_tick >= 200) { ip_tick = 0; refresh_ip(); }
+        if (++ip_tick >= 250) { ip_tick = 0; refresh_ip(); }
         loop_stage = "panel";
         update_panel();
-        /* Redraws wait for the TV's refresh (up to ~17 ms), so they are limited: 30 a second for
-         * about a second after keyboard, mouse or pad input, otherwise 5 a second. */
-        uint32_t gap = (uint32_t)(now - last_input) < 1000u ? 33u : 200u;
-        /* No redraw while the Bluetooth link is mid-message: a redraw can stall the loop long
-         * enough to miss a keyboard report or a light update. */
+
+        /* 30 Hz during controller use, 1 Hz during active PC bursts, 4 Hz idle. */
+        uint32_t gap = (uint32_t)(now - last_input) < 1000u ? 33u :
+                       (last_net_ms && (uint32_t)(now - last_net_ms) < 2000u) ? 1000u : 250u;
         if (dirty && (uint32_t)(now - last_render) >= gap && !btlink_busy(&bt)) {
             render_ui();
             last_render = last_present = now;
         } else if ((uint32_t)(now - last_present) >= 33u && !btlink_busy(&bt)) {
-            loop_stage = "showing the picture again";
+            loop_stage = "present";
             if (present_again()) last_present = now;
         }
         loop_stage = "sleep";
-        if (!served) usleep(pl2303_ready() || bta_ready() || btlink_busy(&bt) ? 300 : dirty ? 1000 : 5000);
+        if (!served) usleep(pl2303_ready() || bta_ready() || btlink_busy(&bt) ? 300 : dirty ? 1000 : 4000);
     }
 
-    trace("exit requested (loop turn %u)", loop_turns);
+    trace("exit (turn %u)", loop_turns);
     watchdog_run = 0;
     if (watchdog_on) { u64 ret; sysThreadJoin(watchdog_id, &ret); }
     stop_server();
+    secure_wipe(api_key, sizeof(api_key));
+    sysUtilUnregisterCallback(0);
     if (gcm_ctx) rsxFinish(gcm_ctx, 1);
+    free(shadow_fb);
+    free(shown_fb[0]);
+    free(shown_fb[1]);
+    free(rsx_host_mem);
     netCtlTerm();
     netDeinitialize();
     if (link_on) pl2303_stop();
@@ -1697,6 +2538,29 @@ def _is_lan_ipv4(host: str) -> bool:
     except ValueError:
         return False
     return addr.is_loopback or any(addr in net for net in RFC1918_NETS)  # loopback: the USB link bridge
+
+def _get(path: str, base: str | None = None, key: str | None = None) -> dict:
+    host = urllib.parse.urlsplit(base or PS3_URL).hostname or ""
+    if not _is_lan_ipv4(host):
+        return {{"error": f"Refused: {{host!r}} is not a private LAN IPv4 address; the key is only sent there."}}
+    req = urllib.request.Request(
+        f"{{base or PS3_URL}}{{path}}",
+        headers={{"X-API-Key": key or PS3_KEY}},
+        method="GET",
+    )
+    try:
+        with lan_urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            err = json.loads(raw)
+        except Exception:
+            err = {{"error": raw or str(e)}}
+        err["http_status"] = e.code
+        return err
+    except OSError as e:
+        return {{"error": f"unreachable: {{e}}"}}
 
 def _post(path: str, payload: dict, base: str | None = None, key: str | None = None) -> dict:
     host = urllib.parse.urlsplit(base or PS3_URL).hostname or ""
@@ -1916,6 +2780,40 @@ def oracle_sweep(console: str, op: str, count: int = 1000000, imm: list[int] | N
         payload["field"] = field
     return _post("/sweep", payload, base, key)
 
+
+@mcp.tool()
+def ps3_rsx_info() -> dict:
+    \"\"\"Query read-only PS3 RSX GPU VRAM, clocks, resolution, and self-test status (/api/rsx).\"\"\"
+    return _get("/api/rsx")
+
+@mcp.tool()
+def ps3_rsx_selftest() -> dict:
+    \"\"\"Run the non-destructive offscreen PS3 RSX VRAM and fence self-test (/rsx-test).\"\"\"
+    return _post("/rsx-test", {{}})
+
+@mcp.tool()
+def ps3_rsx_surface(format: str, width: int, height: int, swizzled: int = 0, align: int = 128) -> dict:
+    \"\"\"Compute PS3 RSX surface pitch, alignment, POT validity, and byte size (/rsx-surface).\"\"\"
+    return _post("/rsx-surface", {{"format": format, "width": int(width), "height": int(height), "swizzled": int(swizzled), "align": int(align)}})
+
+@mcp.tool()
+def ps3_ps2_info() -> dict:
+    \"\"\"Query PS3 PS2 backwards-compatibility tier (EE/GS HW vs ps2_netemu; never leaks IDPS) (/api/ps2).\"\"\"
+    return _get("/api/ps2")
+
+@mcp.tool()
+def ps3_ps2_check(gs_format: str = "", width: int = 0, height: int = 0, header_hex: str = "") -> dict:
+    \"\"\"Inspect PS2 GS VRAM surface sizing or read-only EE ELF/IOP IRX/BIN.ENC headers on PS3 (/ps2-check).\"\"\"
+    if gs_format:
+        return _post("/ps2-check", {{"gs_format": gs_format, "width": int(width), "height": int(height)}})
+    if header_hex:
+        return _post("/ps2-check", {{"header_hex": header_hex}})
+    return _get("/api/ps2")
+
+@mcp.tool()
+def ps3_logs() -> dict:
+    \"\"\"Read the PS3 oracle RAM-only activity log ring buffer (/api/logs).\"\"\"
+    return _get("/api/logs")
 
 @mcp.tool()
 def ps3_telemetry() -> dict:
@@ -2373,14 +3271,26 @@ def ensure_portable_shims() -> None:
         link.symlink_to(py_exe)
 
 
-def isolated_env(extra_paths: list[Path] | None = None, include_env_lib: bool = False) -> dict[str, str]:
+def isolated_env(
+    extra_paths: list[Path] | None = None,
+    include_env_lib: bool = False,
+    temp_dir: str | Path | None = None,
+) -> dict[str, str]:
     ensure_local_state_dirs()
     ensure_portable_shims()
+    chosen_tmp_raw = temp_dir or os.environ.get("GARLIC_ORACLE_TMPDIR", "").strip()
+    if chosen_tmp_raw:
+        tmp_path = Path(str(chosen_tmp_raw)).expanduser().resolve()
+        tmp_path.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_path = LOCAL_STATE / "tmp"
     path_list = [str(p) for p in (extra_paths or [])] + [str(ENV_BIN), str(SHIM_DIR)]
     env = {
         "PATH": ":".join(path_list),
         "HOME": str(LOCAL_STATE / "home"),
-        "TMPDIR": str(LOCAL_STATE / "tmp"),
+        "TMPDIR": str(tmp_path),
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
         "XDG_CACHE_HOME": str(LOCAL_STATE / "cache"),
         "XDG_CONFIG_HOME": str(LOCAL_STATE / "config"),
         "XDG_DATA_HOME": str(LOCAL_STATE / "share"),
@@ -2611,14 +3521,25 @@ def rewrite_sdk_python_shebangs(ps3dev_root: Path, psl1ght_root: Path) -> None:
                     item.chmod(item.stat().st_mode | 0o111)
 
 
-def safe_extract_zip(archive: Path, dest: Path) -> None:
+def safe_extract_zip(archive: Path, dest: Path, max_bytes: int = 1024 * 1024 * 1024) -> None:
+    import stat as _stat
     dest_resolved = dest.resolve()
+    total_size = 0
     with zipfile.ZipFile(archive, "r") as zf:
+        safe_members = []
         for member in zf.infolist():
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if _stat.S_ISLNK(mode):
+                raise RuntimeError(f"Blocked symlink in zip: {member.filename}")
             if member.filename.startswith("/") or ".." in Path(member.filename).parts \
                     or not _within(dest_resolved, dest / member.filename):
                 raise RuntimeError(f"Blocked unsafe zip path: {member.filename}")
-        zf.extractall(dest)
+            total_size += max(0, int(member.file_size))
+            if total_size > max_bytes:
+                raise RuntimeError(f"Zip archive uncompressed size exceeds limit: {archive.name}")
+            safe_members.append(member)
+        for member in safe_members:
+            zf.extract(member, dest)
 
 
 def _within(base: Path, target: Path) -> bool:
@@ -2756,11 +3677,8 @@ class BuilderBackend:
                 self.logs = self.logs[-1500:]
 
     def get_best_pkg(self) -> Path | None:
-        for name in ("ps3-math-node.gnpdrm.pkg", "ps3-math-node.pkg"):
-            p = WORK_DIR / name
-            if p.is_file():
-                return p
-        return None
+        found = [p for p in (WORK_DIR / n for n in ("ps3-math-node.gnpdrm.pkg", "ps3-math-node.pkg")) if p.is_file()]
+        return max(found, key=lambda p: p.stat().st_mtime_ns) if found else None
 
     def get_state(self, since: int = 0) -> dict:
         rt_ok = (ENV_BIN / "make").is_file() and (ENV_BIN / "bash").is_file()
@@ -2854,11 +3772,23 @@ class BuilderBackend:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _download_file(self, url: str, dest: Path):
-        self.log(f"Downloading {url} ...")
-        req = urllib.request.Request(url, headers={"User-Agent": "ps3-math-node-builder/3.2"})
-        with urllib.request.urlopen(req, timeout=90) as resp, open(dest, "wb") as out:
-            shutil.copyfileobj(resp, out)
+    def _download_file(self, url: str, dest: Path, backup_urls: tuple[str, ...] = ()):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.part.{os.getpid()}")
+        candidates = [url] + [u for u in backup_urls if u and u != url]
+        last_err: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            self.log(f"Downloading {'backup ' if idx else ''}{candidate} ...")
+            req = urllib.request.Request(candidate, headers={"User-Agent": "ps3-math-node-builder/3.2"})
+            try:
+                with urllib.request.urlopen(req, timeout=90) as resp, open(tmp, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                os.replace(str(tmp), str(dest))
+                return
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                last_err = exc
+        raise RuntimeError(f"Download failed for {dest.name}: {last_err}") from last_err
 
     def _ensure_c_deps(self, dest: Path = SOURCE_DIR, only: tuple[str, ...] = ()):
         dest.mkdir(parents=True, exist_ok=True)
@@ -2873,13 +3803,15 @@ class BuilderBackend:
             if p.is_file():
                 self.log(f"[WARN] {where}/{name} doesn't match the pinned SHA-256; downloading the pinned copy.")
             tmp = p.with_suffix(p.suffix + ".part")
-            self._download_file(url, tmp)
-            got = sha256_file(tmp)
-            if got != sha:
+            try:
+                self._download_file(url, tmp)
+                got = sha256_file(tmp)
+                if got != sha:
+                    raise RuntimeError(f"{name}: SHA-256 mismatch (got {got}). Not using it.")
+                tmp.replace(p)
+                self.log(f"Downloaded {where}/{name} (SHA-256 OK)")
+            finally:
                 tmp.unlink(missing_ok=True)
-                raise RuntimeError(f"{name}: SHA-256 mismatch (got {got}). Not using it.")
-            tmp.replace(p)
-            self.log(f"Downloaded {where}/{name} (SHA-256 OK)")
 
     def _probe_binary_loads(self, binary: Path, env: dict[str, str]) -> tuple[bool, str]:
         res = subprocess.run([str(binary)], capture_output=True, text=True, env=env)
@@ -3035,12 +3967,15 @@ class BuilderBackend:
             rewrite_sdk_python_shebangs(ps3dev_root, psl1ght_root)
 
             local_icon = WORK_DIR / "ICON0.PNG"
+            if not local_icon.is_file() and (CODE_DIR / "ICON0.PNG").is_file():
+                shutil.copy2(CODE_DIR / "ICON0.PNG", local_icon)
             if not local_icon.is_file():
                 write_fallback_icon(local_icon)
                 self.log("Generated local ICON0.PNG.")
 
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
             write_private(SOURCE_DIR / "build_config.h",
-                          BUILD_CONFIG_H_TEMPLATE.format(port=port, api_key=key, appid=appid))
+                          BUILD_CONFIG_H_TEMPLATE.format(port=port, api_key=key, appid=appid, stamp=stamp))
             (SOURCE_DIR / "main.c").write_text(MAIN_C_TEMPLATE, encoding="utf-8")
             (WORK_DIR / "Makefile").write_text(
                 MAKEFILE_TEMPLATE.format(title=title, appid=appid),
@@ -3138,6 +4073,8 @@ class BuilderBackend:
                 self.log(f"[WARN] webMAN HTTP pre-flight did not respond ({exc}). Trying FTP upload...")
 
             remote_path = "/dev_hdd0/packages/ps3-math-node.pkg"
+            built = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pkg.stat().st_mtime))
+            self.log(f"[SEND] {pkg.name}: {pkg.stat().st_size:,} bytes, built {built}, from {WORK_DIR}")
             self.log(f"Uploading {pkg.name} to ftp://{ftp_user}@{ip}{remote_path} ...")
             with ftplib.FTP() as ftp:
                 ftp.connect(ip, 21, timeout=15)
@@ -3148,18 +4085,33 @@ class BuilderBackend:
                 except ftplib.error_perm:
                     ftp.mkd("/dev_hdd0/packages")
                     ftp.cwd("/dev_hdd0/packages")
-                with open(pkg, "rb") as f:
-                    ftp.storbinary("STOR ps3-math-node.pkg", f, blocksize=65536)
-                # A cut-off upload would install a broken app: compare sizes when the server can say.
+                # Upload under a temporary name and rename it only when it's whole: a cut-off upload must never
+                # sit at the name webMAN installs from (Package Manager would offer a broken package).
+                part = "ps3-math-node.pkg.part"
                 local_size = pkg.stat().st_size
                 try:
-                    ftp.voidcmd("TYPE I")
-                    remote_size = ftp.size("ps3-math-node.pkg")
-                except ftplib.all_errors:
-                    remote_size = None
-                if remote_size is not None and remote_size != local_size:
-                    raise RuntimeError(f"The upload was cut off ({remote_size:,} of {local_size:,} bytes on the "
-                                       "PS3). Check the network and press Send to PS3 again.")
+                    with open(pkg, "rb") as f:
+                        ftp.storbinary(f"STOR {part}", f, blocksize=65536)
+                    # Compare sizes when the server can say (webMAN's FTP answers SIZE in binary mode).
+                    try:
+                        ftp.voidcmd("TYPE I")
+                        remote_size = ftp.size(part)
+                    except ftplib.all_errors:
+                        remote_size = None
+                    if remote_size is not None and remote_size != local_size:
+                        raise RuntimeError(f"The upload was cut off ({remote_size:,} of {local_size:,} bytes on the "
+                                           "PS3). Check the network and press Send to PS3 again.")
+                    try:
+                        ftp.delete("ps3-math-node.pkg")  # RNTO onto an existing file fails on some servers
+                    except ftplib.error_perm:
+                        pass  # no older copy there
+                    ftp.rename(part, "ps3-math-node.pkg")
+                except BaseException:
+                    try:
+                        ftp.delete(part)  # our own temporary file only
+                    except ftplib.all_errors:
+                        pass
+                    raise
             self.log(f"[FTP OK] Uploaded {pkg.name} -> {remote_path}"
                      + (f" ({local_size:,} bytes, size checked)" if remote_size is not None else ""))
 
@@ -3227,17 +4179,23 @@ class BuilderBackend:
             }
         }
         write_private(WORK_DIR / "mcp_config.json", json.dumps(mcp_cfg, indent=2))
-        self.log("[EXPORTED] ps3_math_mcp.py, run_mcp.sh, and mcp_config.json (verify_math, solve_math, be_decode, be_struct, ppc_op, ppc_fpu, ppc_vmx, oracle_exec, oracle_compare, ps3_telemetry). These files hold your keys: keep them out of git.")
+        self.log("[EXPORTED] ps3_math_mcp.py, run_mcp.sh, and mcp_config.json (verify_math, solve_math, be_decode, be_struct, ppc_op, ppc_fpu, ppc_vmx, oracle_exec, oracle_compare, oracle_sweep, ps3_rsx_*, ps3_ps2_*, ps3_logs, ps3_telemetry). These files hold your keys: keep them out of git.")
 
     def action_test(self, data: dict):
         port, key, _, _, ip = self.validate(data, require_ip=True)
         base = self.oracle_base("ps3", ip, str(port))
         tests = [
             ("GET", "/api/status", None),
+            ("GET", "/api/rsx", None),
+            ("POST", "/rsx-surface", {"format": "A8R8G8B8", "width": 1280, "height": 720, "swizzled": 0}),
+            ("GET", "/api/ps2", None),
+            ("POST", "/ps2-check", {"gs_format": "PSMCT32", "width": 640, "height": 448}),
+            ("GET", "/api/logs", None),
             ("POST", "/verify", {"expression": "(3**4 + 19) / 5", "expected": "20"}),
             ("POST", "/be-decode", {"hex": "3F800000"}),
             ("POST", "/be-struct", {"fmt": ">IfH", "hex": "0000002A3F8000000102"}),
             ("POST", "/ppc-op", {"op": "rlwinm", "ra": "0x80000001", "sh": 4, "mb": 0, "me": 31}),
+            ("POST", "/ppc-op", {"op": "rlwinm", "ra": "0x80000001", "sh": 4, "mb": 28, "me": 3}),
             ("POST", "/ppc-op", {"op": "cntlzw", "ra": "0x00100000"}),
             ("POST", "/ppc-op", {"op": "addc", "ra": "0xFFFFFFFFFFFFFFFF", "rb": "1"}),
             ("POST", "/ppc-fpu", {"op": "fmadd", "a": "1.5", "b": "2.0", "c": "0.25"}),
@@ -3387,21 +4345,28 @@ class BuilderBackend:
             XENON_DIR.mkdir(parents=True, exist_ok=True)
             if not (src / "toolchain" / "build-xenon-toolchain").is_file():
                 arc = LOCAL_STATE / "tmp" / f"libxenon-{LIBXENON_COMMIT[:12]}.tar.gz"
-                self._download_file(LIBXENON_TARBALL, arc)
                 unpack = XENON_DIR / "unpack"
-                if unpack.exists():
-                    shutil.rmtree(unpack)
-                unpack.mkdir()
-                safe_extract_tar(arc, unpack)
-                arc.unlink(missing_ok=True)
-                tops = [d for d in unpack.iterdir() if d.is_dir()]
-                if len(tops) != 1:
-                    raise RuntimeError("Unexpected libxenon archive layout.")
-                if src.exists():
-                    shutil.rmtree(src)
-                tops[0].rename(src)
-                shutil.rmtree(unpack)
-                self.log(f"libxenon {LIBXENON_COMMIT[:12]} unpacked into .xenondev/libxenon")
+                try:
+                    self._download_file(
+                        LIBXENON_TARBALL,
+                        arc,
+                        backup_urls=(f"https://codeload.github.com/Free60Project/libxenon/tar.gz/{LIBXENON_COMMIT}",),
+                    )
+                    if unpack.exists():
+                        shutil.rmtree(unpack)
+                    unpack.mkdir()
+                    safe_extract_tar(arc, unpack)
+                    tops = [d for d in unpack.iterdir() if d.is_dir()]
+                    if len(tops) != 1:
+                        raise RuntimeError("Unexpected libxenon archive layout.")
+                    if src.exists():
+                        shutil.rmtree(src)
+                    tops[0].rename(src)
+                    self.log(f"libxenon {LIBXENON_COMMIT[:12]} unpacked into .xenondev/libxenon")
+                finally:
+                    arc.unlink(missing_ok=True)
+                    if unpack.exists():
+                        shutil.rmtree(unpack, ignore_errors=True)
             if patch_libxenon_hid(src):
                 self.log("Patched libxenon's USB HID driver so the 360 program can read a USB keyboard and mouse.")
             if patch_libxenon_serial(src):
@@ -3435,8 +4400,15 @@ class BuilderBackend:
             if not make_bin.is_file():
                 raise RuntimeError("Portable make missing. Launch via ./launch_webui.sh.")
             srcdir = X360_DIR / "source"
+            if X360_DIR != X360_CODE_DIR:  # building outside the suite's folder: bring the 360 program's sources along
+                srcdir.mkdir(parents=True, exist_ok=True)
+                for src in sorted((X360_CODE_DIR / "source").glob("*.[ch]")):
+                    shutil.copy2(src, srcdir / src.name)
+            build_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
             write_private(srcdir / "build_config.h",
-                          f'#pragma once\n#define DEFAULT_PORT {port}\n#define DEFAULT_API_KEY "{key}"\n')
+                          f'#pragma once\n#define DEFAULT_PORT {port}\n#define DEFAULT_API_KEY "{key}"\n'
+                          f'#define BUILD_ID "{build_id}"\n')
+            (X360_DIR / "build_id.txt").write_text(build_id + "\n", encoding="utf-8")
             th = install_oracle_sources(srcdir, "x360")
             self._ensure_c_deps(srcdir, only=("font8x8_basic.h",))
             (X360_DIR / "Makefile").write_text(X360_MAKEFILE, encoding="utf-8")
@@ -3474,29 +4446,58 @@ class BuilderBackend:
         ok, msg = check_xenon_elf(X360_ELF)
         if not ok:
             raise ValueError(f"Build the 360 program first ({msg}).")
-        usb = self.x360_usb_root()
-        dest = usb / "xenon.elf"
-        shutil.copy2(X360_ELF, dest)
-        self.log(f"[OK] Copied {X360_ELF.name} -> {dest.name} on the USB stick ({dest.stat().st_size:,} bytes).")
+        files = self.x360_stick_files()
+        usb = self.x360_usb_root(require_fat32=True, confirmed=str(data.get("usb_confirmed") or ""))
+        try:
+            for rel, content in files.items():
+                usb_safety.safe_write_bytes(usb, rel, content)
+                self.log(f"[OK] On the stick: {rel} ({len(content):,} bytes)")
+        finally:
+            usb_safety.end_writes(usb)
         self.log("On the 360, with the stick plugged in, start XeLL: Peer Pressure: power on with the eject button; "
                  "Bad Update: start it, then open XeLL Launch; RGH/JTAG: boot XeLL. XeLL loads xenon.elf; the oracle shows its address "
                  "and the board model on the TV. 360 E (Winchester): use a Winchester-compatible XeLL Reloaded build.")
 
-    def x360_usb_root(self) -> Path:
-        usb_txt = self.cfg.get("x360_usb", "").strip()
-        usb = Path(usb_txt).expanduser() if usb_txt else None
-        if usb is None or not usb.is_absolute() or not usb.is_dir() or usb.resolve() == WORK_DIR.resolve() \
-                or usb.resolve() in (Path(usb.anchor).resolve(), Path.home().resolve()):
-            raise ValueError("Set the 360's 'USB stick folder' (Settings step) to the top folder of the USB stick "
-                             "(FAT32), as it shows up on this PC.")
-        # XeLL starts these before xenon.elf, and updflash.bin / updxell.bin rewrite the console's flash memory.
-        # Never put the oracle or the soft mod on a stick that has one of them at the top.
-        found = sorted(f.name for f in usb.iterdir() if f.name.lower() in XELL_FIRST)
-        if found:
-            raise ValueError(f"The USB stick has {', '.join(found)} at the top. XeLL would start that instead of the "
-                             "oracle (updflash.bin and updxell.bin even rewrite the 360's flash memory). Move it off "
-                             "the stick first, or use another stick.")
+    def x360_stick_files(self) -> dict[str, bytes]:
+        is_e = str(self.cfg.get("x360_is_e", "")).strip() in ("1", "true", "yes")
+        folders = [d for d in (X360_DIR / "badupdate", X360_CODE_DIR / "badupdate") if d.is_dir()]
+        return usb_safety.oracle_stick_files(X360_ELF, list(dict.fromkeys(folders)), is_e)
+
+    def x360_stick_folder(self, data: dict | None = None) -> Path:
+        """A folder on this PC holding exactly what goes on the stick, for the person to copy. Touches no drive."""
+        if data:
+            self.save_cfg(data)
+        ok, msg = check_xenon_elf(X360_ELF)
+        if not ok:
+            raise ValueError(f"Build the 360 program first ({msg}).")
+        folder = X360_DIR / "for-the-stick"
+        for rel, content in self.x360_stick_files().items():
+            dest = folder / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        return folder
+
+    def x360_usb_root(self, require_fat32: bool = True, confirmed: str | None = None) -> Path:
+        """The checked stick. For a write, `confirmed` must be the exact identity line the person said yes to
+        (x360_usb_identity); None only checks (nothing can be written without a confirmation)."""
+        if not (USB_WRITES_CLEARED and usb_safety.USB_WRITES_CLEARED):
+            raise RuntimeError(USB_OFF_MESSAGE)
+        usb, _ = usb_safety.validate_usb_stick(
+            self.cfg.get("x360_usb", ""),
+            require_fat32=require_fat32,
+            check_xell=True,
+            work_dir=WORK_DIR,
+        )
+        if confirmed is not None:
+            usb_safety.confirm_writes(usb, confirmed)
         return usb
+
+    def x360_usb_identity(self, data: dict | None = None, require_fat32: bool = True) -> str:
+        """One line naming the exact drive behind the chosen stick folder (model, size, serial, bus, device), for the
+        front end to show in its "write to this drive?" question. Checks only: writes nothing."""
+        if data:
+            self.save_cfg(data)
+        return usb_safety.stick_identity(self.x360_usb_root(require_fat32=require_fat32))
 
     def peer_pressure_zip(self, name: str) -> Path:
         """The user's own copy of a Peer Pressure release zip, checked to look like the real thing."""
@@ -3522,7 +4523,13 @@ class BuilderBackend:
         """First time only: put the Peer Pressure installer on the 360's USB stick (BadUpdatePayload/ and Content/
         at the top of the stick, as its install guide says). Nothing on the stick is deleted."""
         self.save_cfg(data)
-        usb = self.x360_usb_root()
+        usb = self.x360_usb_root(confirmed=str(data.get("usb_confirmed") or ""))
+        try:
+            self._softmod_write(usb)
+        finally:
+            usb_safety.end_writes(usb)
+
+    def _softmod_write(self, usb: Path) -> None:
         z = self.peer_pressure_zip("SoftmodInstaller.zip")
         root = usb.resolve()
         count = 0
@@ -3536,11 +4543,9 @@ class BuilderBackend:
                 if root not in dest.parents:
                     continue
                 if info.is_dir():
-                    dest.mkdir(parents=True, exist_ok=True)
+                    usb_safety.safe_mkdir(usb, "/".join(parts))
                     continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info) as src, open(dest, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                usb_safety.safe_write_bytes(usb, "/".join(parts), zf.read(info))
                 count += 1
         self.log(f"[OK] Put the Peer Pressure installer on the USB stick ({count} files in BadUpdatePayload and "
                  "Content).")
@@ -3589,160 +4594,21 @@ class BuilderBackend:
             out.append((item.name, safe))
         return out
 
-    def _bu_put(self, usb: Path, rel: str, data: bytes) -> None:
-        root = usb.resolve()
-        dest = usb.joinpath(*[p for p in rel.split("/") if p]).resolve()
-        if root not in dest.parents:
-            raise ValueError(f"refused a path outside the stick: {rel}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-
     def action_x360_badupdate_usb(self, data: dict):
         """Make the Bad Update stick from the user's own downloads (README "Bad Update", step 2), on any system."""
         self.save_cfg(data)
-        usb = self.x360_usb_root()
-        fs = usb_filesystem(usb)
-        if fs and fs not in ("vfat", "msdos", "fat", "fat32", "FAT32"):
-            raise ValueError(f"The stick is {fs}, not FAT32. Format it on the 360 first (README: Bad Update, step 2.1: "
-                             "Settings > System > Storage, pick the stick, Y, Format), then plug it into this PC again.")
-        sources = self._bu_sources()
-        if not sources:
-            raise ValueError("x360/badupdate/ is empty. Download the files its ABOUT.md lists into it first.")
+        confirmed = str(data.get("usb_confirmed") or "")
+        usb = self.x360_usb_root(require_fat32=True, confirmed=confirmed)
         is_e = str(self.cfg.get("x360_is_e", "")).strip() in ("1", "true", "yes")
-        self.run_bg(lambda: self._x360_badupdate_copy(usb, sources, is_e))  # big copies: off the window's thread
 
-    def _x360_badupdate_copy(self, usb: Path, sources: list, is_e: bool) -> None:
-        done = {"system_update": "", "badupdate": "", "xeunshackle": "", "demo": "", "xell_launch": "", "xell_2f": ""}
-        rbb = re.compile(r"rock\s*band\s*blitz", re.I)
-        used_for_badupdate: set[str] = set()
+        def work():
+            try:
+                usb_safety.build_badupdate_stick(usb, BADUPDATE_DIR, is_360_e=is_e, work_dir=WORK_DIR, log=self.log,
+                                                 confirmed_identity=confirmed)
+            finally:
+                usb_safety.end_writes(usb)
 
-        # 0. Microsoft's own USB system update (dashboard 17559, which Bad Update needs), if it was downloaded.
-        for name, files in sources:
-            picked = []
-            for p, r in files:
-                parts = p.split("/")
-                if "$SystemUpdate" in parts[:-1]:
-                    picked.append(("/".join(parts[parts.index("$SystemUpdate"):]), r))
-            if picked:
-                for rel, r in picked:
-                    self._bu_put(usb, rel, r())
-                done["system_update"] = f"{name} ({len(picked)} files)"
-                break
-        # 1. Bad Update: BadUpdatePayload/ and Content/ from its Rock Band Blitz folder.
-        for name, files in sources:
-            picked = []
-            for p, r in files:
-                parts = p.split("/")
-                for i, part in enumerate(parts[:-1]):
-                    if rbb.search(part) and parts[i + 1] in ("BadUpdatePayload", "Content") and i + 2 < len(parts):
-                        picked.append(("/".join(parts[i + 1:]), r))
-                        break
-            if not any(rel.startswith("BadUpdatePayload/") for rel, _ in picked):
-                picked = []  # a Rock Band Blitz folder without the exploit's payload (the demo itself, say)
-            if picked and not done["badupdate"]:
-                used_for_badupdate.add(name)
-                for rel, r in picked:
-                    self._bu_put(usb, rel, r())
-                done["badupdate"] = f"{name} ({len(picked)} files)"
-        # 2. XeUnshackle: everything in it but its readme, over Bad Update's files (it replaces default.xex).
-        for name, files in sources:
-            if "xeunshackle" not in name.lower() and not any("xeunshackle" in p.lower() for p, _ in files):
-                continue
-            tops = {p.split("/")[0] for p, _ in files}
-            strip = len(tops) == 1 and not any(p.count("/") == 0 for p, _ in files)  # one wrapper folder
-            n = 0
-            for p, r in files:
-                rel = p.split("/", 1)[1] if strip else p
-                if rel.split("/")[-1].lower().startswith("readme"):
-                    continue
-                self._bu_put(usb, rel, r())
-                n += 1
-            done["xeunshackle"] = f"{name} ({n} files)"
-            break
-        # 3. The Rock Band Blitz demo: its Content/0000000000000000/5841122D/... folder.
-        for name, files in sources:
-            picked = []
-            for p, r in files:
-                parts = p.split("/")
-                for i in range(len(parts) - 3):
-                    if parts[i] == "Content" and parts[i + 1] == RBB_TITLE_DIR[1] and parts[i + 2].upper() == RBB_TITLE_DIR[2]:
-                        picked.append(("/".join(parts[i:]), r))
-                        break
-            if name in used_for_badupdate:
-                continue  # Bad Update's own Content folder (the exploit save), already copied
-            if picked and not done["demo"]:
-                for rel, r in picked:
-                    self._bu_put(usb, rel, r())
-                done["demo"] = f"{name} ({len(picked)} files)"
-        # 4. XeLL Launch: the folder holding xell.bin and its .xex goes to Apps/XeLL Launch/.
-        for name, files in sources:
-            dirs: dict[str, list] = {}
-            for p, r in files:
-                d, _, f = p.rpartition("/")
-                dirs.setdefault(d, []).append((f, r))
-            for d, entries in dirs.items():
-                names = {f.lower() for f, _ in entries}
-                if "xell.bin" in names and any(f.endswith(".xex") for f in names):
-                    for f, r in entries:
-                        self._bu_put(usb, f"Apps/XeLL Launch/{f}", r())
-                    done["xell_launch"] = f"{name} ({len(entries)} files)"
-                    break
-            if done["xell_launch"]:
-                break
-        # 5. Not a 360 E: XeLL Launch's xell.bin becomes the older xell-2f.bin (the newer one starts only on a 360 E).
-        if done["xell_launch"] and not is_e:
-            for name, files in sources:
-                hit = next((r for p, r in files if p.split("/")[-1].lower() == "xell-2f.bin"), None)
-                if hit:
-                    self._bu_put(usb, "Apps/XeLL Launch/xell.bin", hit())
-                    done["xell_2f"] = name
-                    break
-        # 6. Start XeLL Launch by itself after Bad Update: Dashlaunch's default launch in XeUnshackle's launch.ini.
-        ini = usb / "launch.ini"
-        xex = next((f.name for f in (usb / "Apps" / "XeLL Launch").glob("*.xex")), None) \
-            if (usb / "Apps" / "XeLL Launch").is_dir() else None
-        default_set = False
-        if ini.is_file() and xex:
-            text = ini.read_text(encoding="utf-8", errors="replace")
-            line = f"Default = Usb:\\Apps\\XeLL Launch\\{xex}"
-            if re.search(r"(?im)^\s*Default\s*=.*$", text):
-                text = re.sub(r"(?im)^\s*Default\s*=.*$", lambda m: line, text, count=1)
-            elif re.search(r"(?im)^\[Paths\]\s*$", text):
-                text = re.sub(r"(?im)^\[Paths\]\s*$", lambda m: "[Paths]\n" + line, text, count=1)
-            else:
-                text = "[Paths]\n" + line + "\n\n" + text
-            ini.write_text(text, encoding="utf-8")
-            default_set = True
-
-        for what, label in (("badupdate", "Bad Update (its Rock Band Blitz folder)"), ("xeunshackle", "XeUnshackle"),
-                            ("demo", "the Rock Band Blitz demo"), ("xell_launch", "XeLL Launch")):
-            if done[what]:
-                self.log(f"[OK] {label}: from {done[what]}")
-            else:
-                self.log(f"[MISSING] {label}: not found in x360/badupdate/ (see its ABOUT.md).")
-        if done["system_update"]:
-            self.log(f"[OK] Microsoft's system update (dashboard 17559): from {done['system_update']}. A 360 on an older "
-                     "dashboard asks to update when the stick goes in: say Yes, and don't turn it off until it restarts.")
-        else:
-            self.log("[NOTE] No Microsoft system update in x360/badupdate/. Fine if the 360 already shows dashboard "
-                     "17559 (Settings > System > Console Settings > System Info); otherwise add it (ABOUT.md).")
-        if done["xell_launch"]:
-            if is_e:
-                self.log("[OK] 360 E: XeLL Launch keeps its own xell.bin.")
-            elif done["xell_2f"]:
-                self.log(f"[OK] Not a 360 E: xell.bin is now the older xell-2f.bin (from {done['xell_2f']}).")
-            else:
-                self.log("[WARN] Not a 360 E (setting), but the older XeLL (with xell-2f.bin) isn't in x360/badupdate/: "
-                         "XeLL may not start. Add it (ABOUT.md) and press this button again, or tick '360 E'.")
-        if default_set:
-            self.log("[OK] launch.ini: XeLL Launch is the default launch, so it starts after Bad Update by itself.")
-        elif done["xell_launch"]:
-            self.log("[NOTE] No launch.ini from XeUnshackle on the stick: after Bad Update, open Apps > XeLL Launch "
-                     "from a file manager (README, Bad Update step 4).")
-        if all(done[k] for k in ("badupdate", "xeunshackle", "demo", "xell_launch")):
-            self.log("Stick ready for Bad Update. Next: Copy to USB stick (xenon.elf), then README: Bad Update, step 3.")
-        else:
-            raise ValueError("The stick isn't complete yet: see [MISSING] above.")
+        self.run_bg(work)
 
     def action_x360_test(self, data: dict):
         port, key, ip = self.validate_x360(data)
@@ -3814,7 +4680,7 @@ class BuilderBackend:
         for other, ob in self.bridges.items():
             if other != which and ob.serial == link:
                 raise ValueError(f"{link} is already the USB link for {other}; each console needs its own cable.")
-        tools = str(WORK_DIR / "tools")
+        tools = str(CODE_DIR / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
         import usb_bridge  # noqa: E402  (tools/usb_bridge.py)
@@ -3840,7 +4706,7 @@ class BuilderBackend:
     @staticmethod
     def bt_command() -> str:
         """How to start the Bluetooth link (it needs root for the keyboard ports, so the user runs it)."""
-        return f"sudo -E PS3_API_KEY=<key> {ENV_BIN / 'python'} {WORK_DIR / 'tools' / 'bt_bridge.py'}"
+        return f"sudo -E PS3_API_KEY=<key> {ENV_BIN / 'python'} {CODE_DIR / 'tools' / 'bt_bridge.py'}"
 
     def ensure_bt_deps(self):
         """Install dbus-next (the Bluetooth link's only extra library) into the portable runtime."""
@@ -4047,7 +4913,7 @@ class BuilderBackend:
         else:
             raise ValueError("console must be ps3 or x360")
         py = ENV_BIN / "python"
-        cmd = [str(py if py.is_file() else Path(sys.executable)), str(WORK_DIR / "tools" / "oracle_client.py"),
+        cmd = [str(py if py.is_file() else Path(sys.executable)), str(CODE_DIR / "tools" / "oracle_client.py"),
                "selftest", f"--{which}", self.oracle_base(which, ip, str(port))]
         if speed:
             cmd[2:3] = ["sweep"]
@@ -4066,7 +4932,7 @@ class BuilderBackend:
         with self.lock:
             c = dict(self.cfg)
         py = ENV_BIN / "python"
-        cmd = [str(py if py.is_file() else Path(sys.executable)), str(WORK_DIR / "tools" / "oracle_client.py"), "compare-all",
+        cmd = [str(py if py.is_file() else Path(sys.executable)), str(CODE_DIR / "tools" / "oracle_client.py"), "compare-all",
                "--ps3", self.oracle_base("ps3", c["ps3_ip"], c["port"]),
                "--x360", self.oracle_base("x360", c["x360_ip"], c["x360_port"]),
                "--cases", "64"]

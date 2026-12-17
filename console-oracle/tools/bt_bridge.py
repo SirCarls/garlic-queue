@@ -46,6 +46,7 @@ import queue
 import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -433,8 +434,20 @@ def f64_bits(tok) -> int | None:
         if len(h) == 16:
             return int(h, 16)
         if len(h) == 8:
-            f = struct.unpack(">f", bytes.fromhex(h))[0]
-            return struct.unpack(">Q", struct.pack(">d", f))[0]
+            w = int(h, 16)
+            sign = (w >> 31) << 63
+            e, m = (w >> 23) & 0xFF, w & 0x7FFFFF
+            if e == 0xFF:
+                return sign | (0x7FF << 52) | (m << 29)
+            if e == 0:
+                if m == 0:
+                    return sign
+                e = 1
+                while not (m & 0x800000):
+                    m <<= 1
+                    e -= 1
+                m &= 0x7FFFFF
+            return sign | ((e - 127 + 1023) << 52) | (m << 29)
         return None
     try:
         return struct.unpack(">Q", struct.pack(">d", float(s)))[0]
@@ -629,7 +642,7 @@ class Oracle:
         h = int.from_bytes(ans[4:12], "big")
         ms = int.from_bytes(ans[12:16], "big")
         names = ["vd", "va", "vb", "vc", "fd", "fa", "fb", "fc", "rd", "ra", "rb", "rc"]
-        if None in (seed, start, count) or index >= len(self.ops):
+        if None in (seed, start, count) or index >= len(self.ops) or field >= len(names):
             raise LinkError("sweep answer doesn't match the request")
         return 200, ('{"target":"%s","op":"%s","index":%d,"mode":"%s","field":"%s","seed":"0x%016x",'
                      '"start":%d,"count":%d,"hash":"0x%016x","ms":%d}') % (
@@ -782,7 +795,10 @@ def make_handler(oracle: Oracle, key: str):
         def do_POST(self):
             if not self._checks() or not self._authed():
                 return
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send(400, b'{"error":"Invalid Content-Length"}')
             if n < 0 or n > 64000 + 4096:
                 return self._send(413, b'{"error":"Request too large"}')
             body = self.rfile.read(n)
@@ -994,7 +1010,13 @@ class HidKeyboard:
             raise SystemExit(f"BlueZ refused the keyboard profile: {problem[0]}\n"
                              "Is bluetoothd running (with -P input, see --help) and are you root (sudo -E)?")
         # Keyboard device class (peripheral, keyboard), so the PS3 lists us as one.
-        os.system(f"btmgmt --index {self.adapter.replace('hci', '')} class 5 64 >/dev/null 2>&1")
+        try:
+            subprocess.run(
+                ["btmgmt", "--index", self.adapter.replace("hci", ""), "class", "5", "64"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     # -- L2CAP channels
     def listen(self):

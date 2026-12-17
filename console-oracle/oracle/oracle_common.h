@@ -8,7 +8,7 @@
 typedef struct {
     const char *name;
     uint8_t nimm;
-    int16_t imm[2];
+    int16_t imm[3];
     uint8_t cls;
     uint32_t word;
     uint8_t mem;    /* memory entries: access size | ORACLE_MEM_SELF_ALIGN | ORACLE_MEM_UNALIGNED_OK */
@@ -160,3 +160,21 @@ int oracle_peer_allowed(uint32_t peer, uint32_t my_ip, uint32_t my_mask);
  * 0 means refuse with 403. Stops other websites, and DNS-rebinding tricks, from using the browser of
  * someone on your network to reach the console. */
 int oracle_check_request(const char *head);
+
+/* Hardware "try / catch" exception recovery record for single-snippet execution. */
+typedef struct {
+    volatile uint32_t armed;      /* 1 while executing a single 2-word (insn + blr) snippet */
+    volatile uint32_t trapped;    /* 1 if an exception (0x700 / 0x600 / 0xF20) was caught */
+    volatile uint32_t vector;     /* exception vector caught, e.g. 0x700, 0x600, 0xF20 */
+    volatile uint64_t srr0;       /* faulting instruction address before skipping +4 to blr */
+    volatile uint64_t srr1;       /* machine state / trap reason bits from SRR1 */
+    volatile uint64_t resume_pc;  /* expected address of the trailing blr instruction */
+    volatile uint32_t trap_count; /* lifetime caught traps since boot */
+} oracle_try_state_t;
+
+extern oracle_try_state_t oracle_try_ctx;
+int oracle_try_handle_exception(uint32_t vector, uint64_t *srr0, uint64_t srr1);
+
+/* Optional cooperative input-poll hook called periodically during long sweeps/batches
+ * so controller/HID input never stalls while processing requests. Default NULL. */
+extern void (*oracle_input_poll_hook)(void);

@@ -22,21 +22,32 @@ class QATask:
         if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
                                        or not 16 <= max_tokens <= 32768):
             raise ValueError("max_tokens must be a whole number from 16 to 32768")
-        for key in ("consoles", "wiki", "modules"):
+        wiki_opt = spec.get("wiki")
+        if wiki_opt is not None and not isinstance(wiki_opt, bool):
+            raise ValueError("'wiki' must be true or false")
+        for key in ("consoles", "modules"):
             if not isinstance(spec.get(key, False), bool):
                 raise ValueError(f"'{key}' must be true or false")
         return {"prompt": prompt, "system": system, "answer": None, "max_tokens": max_tokens,
-                "consoles": spec.get("consoles", False), "wiki": spec.get("wiki", False),
+                "consoles": spec.get("consoles", False), "wiki": wiki_opt,
                 "modules": spec.get("modules", False)}
 
     def step(self, state, llm):
         topic = f"qa: {state['prompt'][:60]}"
         settings = getattr(llm, "settings", None)
         helpers = []
-        if state.get("wiki"):
+        want_wiki = state.get("wiki")
+        if want_wiki is None and settings is not None and getattr(settings, "auto_wiki_all_servers", False):
+            want_wiki = wiki_ready(settings)
+        if want_wiki:
             if settings is not None and wiki_ready(settings):
-                helpers.append(WikiHelper(ZimWiki(settings.wiki_path, settings.wiki_max_chars),
-                                          settings.wiki_rounds))
+                from .. import zim_manager
+                from ..wiki import open_multi_wiki
+                use_multi = bool(getattr(settings, "wiki_dirs", None)) or not getattr(settings, "wiki_zim", "") or bool(
+                    zim_manager.auto_gvfs_wiki_dirs()
+                )
+                book = open_multi_wiki(settings) if use_multi else ZimWiki(settings.wiki_path, settings.wiki_max_chars)
+                helpers.append(WikiHelper(book, settings.wiki_rounds))
             else:
                 state["wiki_lookups"] = None          # asked for, but no wiki is set up: answered without
         if state.get("consoles"):

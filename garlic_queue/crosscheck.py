@@ -14,17 +14,25 @@ Legion, 1060 and PS4"). So, in the pool (pool.py):
 
 Agreement is judged on the final answer only: the "FINAL:" line when there is one, else the last line that has
 something in it. When both hold numbers (decimal, hex, scientific), the numbers must be the same values in the same
-order; otherwise the words must be the same after case, spacing and punctuation are evened out. The tally of how
-often each server agreed is kept beside the slot files (crosscheck.json: counts and a date only, never a question or
-an answer), for deciding when one can be trusted alone: "agreed" (its answer was the one used), "overruled" (two
-others agreed on another), "disputed" (no two agreed) and "unchecked" (no other server could answer).
+order (and any opposing polarity words such as yes/no or big/little must not disagree); otherwise the words must be
+the same after case, spacing and punctuation are evened out. The tally of how often each server agreed is kept beside
+the slot files (crosscheck.json: counts and a date only, never a question or an answer), for deciding when one can be
+trusted alone: "agreed" (its answer was the one used), "overruled" (two others agreed on another), "disputed" (no two
+agreed) and "unchecked" (no other server could answer).
 """
 import json
 import os
 import re
+import threading
 import time
 from fractions import Fraction
 from pathlib import Path
+
+_LOCK = threading.Lock()
+POLARITY = frozenset({
+    "yes", "no", "true", "false", "valid", "invalid", "pass", "passed", "fail", "failed",
+    "not", "none", "never", "always", "signed", "unsigned", "big", "little", "same", "different",
+})
 
 FINAL_HINT = "\n\nEnd your reply with one line: FINAL: followed by the answer only."
 FINAL_LINE = re.compile(r"^\W*(?:final(?:\s+answer)?|answer)\s*[:=]\s*(.+)$", re.I)
@@ -74,25 +82,32 @@ def agree(a, b):
         return False
     na, nb = _numbers(fa), _numbers(fb)
     if na or nb:
-        return na == nb
+        if na != nb:
+            return False
+        pa = {w for w in _words(NUMBER.sub(" ", fa)).split() if w in POLARITY}
+        pb = {w for w in _words(NUMBER.sub(" ", fb)).split() if w in POLARITY}
+        if pa and pb and pa != pb:
+            return False
+        return True
     return _words(fa) == _words(fb)
 
 
 def record(folder, server, outcome):
     """Adds one outcome ("agreed", "overruled", "disputed" or "unchecked") to SERVER's tally. Never raises."""
     try:
-        path = Path(folder) / FILE
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        one = data.setdefault(server, {"agreed": 0, "overruled": 0, "disputed": 0, "unchecked": 0})
-        one[outcome] = int(one.get(outcome, 0)) + 1
-        one["last"] = time.strftime("%Y-%m-%d %H:%M", time.localtime())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
+        with _LOCK:
+            path = Path(folder) / FILE
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            one = data.setdefault(server, {"agreed": 0, "overruled": 0, "disputed": 0, "unchecked": 0})
+            one[outcome] = int(one.get(outcome, 0)) + 1
+            one["last"] = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
     except Exception:  # noqa: BLE001 - a tally must never break an answer
         pass
 

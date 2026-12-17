@@ -22,7 +22,7 @@ from .pool import make_client
 from .queue import FINISHED, JobStore, Runner, lock_age, stale_after
 from .tally import Tally
 from .textio import InputProblem, decode_text, read_text_file
-from .wiki import WikiHelper, ZimWiki
+from .wiki import WikiHelper, ZimWiki, open_multi_wiki
 
 OK, BAD, NOTE = "[ ok ]", "[FAIL]", "[note]"
 THINK_CHOICES = [e for e in config.REASONING_EFFORTS if e]
@@ -266,6 +266,8 @@ def cmd_setup(args, s):
 
 # --------------------------------------------------------------------------- ask
 def cmd_ask(args, s):
+    from . import killswitch
+    killswitch.assert_active(s, "ask a question")
     question = read_text_arg(args.question)
     if not question or not question.strip():
         print("nothing to ask", file=sys.stderr)
@@ -287,13 +289,14 @@ def cmd_ask(args, s):
         client = make_client(s)
     tally = Tally(s.data_path)
     topic = args.topic or question.strip().splitlines()[0][:60]
-    if args.wiki and not s.wiki_zim:
-        print("--wiki needs an encyclopedia file first. Run:  garlic-queue wiki use <path to your .zim file>",
+    wiki_reader = open_multi_wiki(s) if args.wiki else None
+    if args.wiki and wiki_reader is None:
+        print("--wiki needs an encyclopedia file or folder first. Run:  garlic-queue wiki use <path to .zim>",
               file=sys.stderr)
         return 2
     helpers = []
-    if args.wiki:
-        helpers.append(WikiHelper(ZimWiki(s.wiki_path, s.wiki_max_chars), s.wiki_rounds))
+    if args.wiki and wiki_reader is not None:
+        helpers.append(WikiHelper(wiki_reader, s.wiki_rounds))
     if args.consoles:
         console_helper = ConsoleHelper(s)
         if not console_helper.available:
@@ -657,6 +660,43 @@ def cmd_retry(args, s):
     return 0
 
 
+def cmd_hold(args, s):
+    print(JobStore(s.data_path).set_hold(args.job, True)["status"])
+    return 0
+
+
+def cmd_release(args, s):
+    print(JobStore(s.data_path).set_hold(args.job, False)["status"])
+    return 0
+
+
+def cmd_route(args, s):
+    from . import usage_router
+
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        raise InputProblem("give a prompt/question to route")
+    router = usage_router.UsageRouter(s)
+    dec = router.route(
+        prompt,
+        target_console=args.target,
+        prefer_offline=not args.allow_cloud,
+        x360_ready=True if args.x360_ready else None,
+    )
+    if args.json:
+        print(json.dumps(dec.to_dict(), indent=2))
+        return 0
+    if args.handover:
+        print(router.compact_handover_card(prompt, decision=dec))
+        return 0
+    print(f"tier: {dec.tier} -> server={dec.target_server} console={dec.target_console} hold={dec.hold_recommended}")
+    print(f"budget: thinking={dec.enable_thinking} cross_check={dec.cross_check} rigor={dec.rigor} max_modules={dec.max_modules} zim={dec.use_zim}")
+    if dec.deterministic_cmd:
+        print(f"run first (0 tokens): {dec.deterministic_cmd}")
+    print(f"reason: {dec.reason}")
+    return 0
+
+
 def cmd_tally(args, s):
     from . import console_use
     print(Tally(s.data_path).markdown(), end="")
@@ -818,9 +858,52 @@ def cmd_shortcut(args, s):
     return 0
 
 
+def cmd_cod3_overnight(args, s):
+    """Run overnight hands-off CoD3 PS3 / Xbox 360 oracle tests (no LLM)."""
+    from . import cod3_overnight_oracle
+    res = cod3_overnight_oracle.Cod3OvernightRunner(s).run(
+        mode=args.mode,
+        hours=args.hours,
+        loops=args.loops,
+        cases_per_cycle=args.cases_per_cycle,
+        seed=args.seed,
+        log_fn=print,
+    )
+    return 0 if res["ok"] else 1
+
+
+def cmd_cod3_oracle(args, s):
+    """Run deterministic CoD3 PS3 / Xbox 360 hardware oracle verification packs (no LLM)."""
+    from . import cod3_oracle_tests
+    res = cod3_oracle_tests.Cod3OracleSuiteRunner(s).run(
+        mode=args.mode,
+        pack=args.pack,
+        log_fn=print,
+    )
+    return 0 if res["ok"] else 1
+
+
 def cmd_oracle(args, s):
     """The PS3 / Xbox 360 instruction oracle (README section 9b): status, or any of its client's commands."""
     from . import consoles
+    if args.oracle_command == "jobs":
+        from . import oracle_jobs
+        rest = list(args.rest)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return oracle_jobs.main(rest, load=lambda: s)
+    if args.oracle_command == "stick":
+        from . import x360_stick
+        rest = list(args.rest)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return x360_stick.main(rest, load=lambda: s)
+    if args.oracle_command == "update":
+        from . import x360_update
+        rest = list(args.rest)
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return x360_update.main(rest, load=lambda: s)
     if args.oracle_command == "status":
         from . import console_use
         for text in consoles.status_lines(s):
@@ -997,10 +1080,10 @@ def cmd_wiki_off(args, s):
 
 
 def cmd_wiki_check(args, s):
-    if not s.wiki_zim:
-        print(f"{BAD} no encyclopedia file set yet. Run:  garlic-queue wiki use <path to your .zim file>")
+    wiki = open_multi_wiki(s) if not s.wiki_zim else ZimWiki(s.wiki_path)
+    if wiki is None:
+        print(f"{BAD} no encyclopedia file or folder set yet. Run:  garlic-queue wiki use <path to your .zim file>")
         return 1
-    wiki = ZimWiki(s.wiki_path)
     try:
         facts = wiki.info()
     except LookupError as e:
@@ -1020,10 +1103,10 @@ def cmd_wiki_check(args, s):
 
 
 def cmd_wiki_get(args, s):
-    if not s.wiki_zim:
-        print(f"{BAD} no encyclopedia file set yet. Run:  garlic-queue wiki use <path to your .zim file>")
+    wiki = open_multi_wiki(replace(s, wiki_max_chars=args.chars)) if not s.wiki_zim else ZimWiki(s.wiki_path, args.chars)
+    if wiki is None:
+        print(f"{BAD} no encyclopedia file or folder set yet. Run:  garlic-queue wiki use <path to your .zim file>")
         return 1
-    wiki = ZimWiki(s.wiki_path, args.chars)
     try:
         print(wiki.get(args.title))
         return 0
@@ -1036,10 +1119,10 @@ def cmd_wiki_get(args, s):
 
 
 def cmd_wiki_search(args, s):
-    if not s.wiki_zim:
-        print(f"{BAD} no encyclopedia file set yet. Run:  garlic-queue wiki use <path to your .zim file>")
+    wiki = open_multi_wiki(s) if not s.wiki_zim else ZimWiki(s.wiki_path)
+    if wiki is None:
+        print(f"{BAD} no encyclopedia file or folder set yet. Run:  garlic-queue wiki use <path to your .zim file>")
         return 1
-    wiki = ZimWiki(s.wiki_path)
     try:
         wiki.info()
     except LookupError as e:
@@ -1051,6 +1134,162 @@ def cmd_wiki_search(args, s):
     if not found:
         print("no matching titles (try an exact title with: wiki get)")
     return 0 if found else 1
+
+
+def cmd_wiki_updates(args, s):
+    from . import zim_manager
+    installed = zim_manager.discover_zims(s, include_gvfs=True)
+    if installed:
+        print("Installed / reachable .zim archives:")
+        for z in installed:
+            net = " [NET]" if z.is_network else " [LOCAL]"
+            print(f"  - {z.filename} ({z.corpus}, {z.date_tag or 'undated'}, {z.size_mb:,.1f} MB{net})")
+    recs = zim_manager.check_for_updates(installed)
+    print("\nOfficial Kiwix HTTPS Catalog:")
+    for r in recs:
+        mark = "NEW/UPDATE" if r["update_available"] else r["status"].upper()
+        print(f"  [{mark}] {r['id']}: installed={r['local_date'] or 'none'} latest={r['latest_file'] or '-'} ({r['status']})")
+    return 0
+
+
+def cmd_wiki_download(args, s):
+    from . import zim_manager
+    url = args.target
+    if not url.startswith("https://"):
+        installed = zim_manager.discover_zims(s, include_gvfs=True)
+        recs = {r["id"]: r for r in zim_manager.check_for_updates(installed)}
+        match = recs.get(url)
+        if not match or not match.get("latest_url"):
+            raise ValueError(f"Unknown ZIM id {url!r} or mirror offline. Pass an official Kiwix https:// URL or check id via `wiki updates`.")
+        url = match["latest_url"]
+    last_pct = [-1]
+
+    def prog(done_b, total_b):
+        if total_b:
+            pct = int(done_b * 100 / total_b)
+            if pct >= last_pct[0] + 5 or pct == 100:
+                last_pct[0] = pct
+                print(f"  downloading: {done_b / (1024 * 1024):.1f} / {total_b / (1024 * 1024):.1f} MB ({pct}%)", flush=True)
+
+    out = zim_manager.download_zim(url, args.dest, overwrite=args.overwrite, on_progress=prog)
+    print(f"{OK} saved {out}")
+    return 0
+
+
+def cmd_fleet(args, s):
+    from . import dashboard_tab, fleet
+    snap = dashboard_tab.dashboard_snapshot(s, check_live=not args.offline)
+    if args.json:
+        print(json.dumps(snap, indent=2))
+        return 0
+    ks = snap["killswitch"]
+    cnt = snap["counts"]
+    print("=== garlic-queue Fleet Dashboard ===")
+    if ks["engaged"]:
+        print(f"KILLSWITCH : ■ [KILL] MASTER OFF — {ks['reason'] or 'engaged'}")
+    else:
+        print("KILLSWITCH : ● [ON] Active (systems ready)")
+    print(f"AI Servers : {cnt['llm_online']}/{cnt['llm_total']} online ({cnt['llm_busy']} busy)")
+    for row in snap["llms"]:
+        info = " · ".join(x for x in (row.get("model"), row.get("metrics"), row.get("used")) if x)
+        print(f"  {row['badge']:10s} #{row['rank']} {row['title']} [{row['machine_type']}]" + (f" · {info}" if info else ""))
+    print(f"Consoles   : {cnt['oracle_online']}/{cnt['oracle_total']} online")
+    for orow in snap["oracles"]:
+        print(f"  {orow['badge']:10s} {orow['label']} ({orow['type']}) @ {orow.get('url') or 'unset'}")
+    if snap["conflicts"]:
+        print("Conflicts  :")
+        for c in snap["conflicts"]:
+            print(f"  ▲ [WARN] {c}")
+    if snap["workflows"]:
+        print("Workflows  :")
+        for wf in snap["workflows"]:
+            b, _l, _d = fleet.symbol_for("kill" if ks["engaged"] else ("working" if wf["state"] == "running" else wf["state"]))
+            print(f"  {b:10s} {wf['title']} — {wf['summary']}")
+    print(f"ZIMs       : {len(snap['zims'])} reachable")
+    return 0
+
+
+def cmd_killswitch(args, s):
+    from . import handoff_workflow, killswitch
+    act = args.action
+    if act == "on":
+        st = handoff_workflow.engage_killswitch_and_stop_all(s, why=args.reason or "Engaged via CLI")
+        print(f"■ [KILL] MASTER KILLSWITCH ON ({st['master_off_file']})")
+        return 0
+    if act == "off":
+        st = killswitch.clear(s)
+        print("● [ON] Master Killswitch flags cleared.")
+        if st["engaged"]:
+            print(f"▲ [WARN] Still engaged via environment: {', '.join(st['sources'])}")
+            return 1
+        return 0
+    st = killswitch.status(s)
+    if st["engaged"]:
+        print(f"■ [KILL] MASTER KILLSWITCH ON: {st['reason'] or 'stop flag present'}")
+        for src in st["sources"]:
+            print(f"  source: {src}")
+        return 1
+    print("● [ON] Master Killswitch is OFF (ready)")
+    return 0
+
+
+def cmd_deploy(args, s):
+    from . import console_deploy
+    res = console_deploy.deploy_artifact(
+        s,
+        args.console_type,
+        args.host,
+        args.artifact,
+        port=args.port,
+        method=args.method or "",
+        remote_dir=args.remote_dir or "",
+        remote_filename=args.remote_filename or "",
+        username=args.user or "anonymous",
+        password=args.password or "",
+        dry_run=args.dry_run,
+        trigger_ps3_install=args.ps3_install,
+    )
+    print(f"{OK} {res['message']}")
+    return 0
+
+
+def cmd_build_apk(args, s):
+    from . import android_apk_builder
+    if args.check:
+        res = android_apk_builder.inspect_android_project(s, work_dir=args.work_dir or None)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    res = android_apk_builder.build_android_apk(
+        s,
+        work_dir=args.work_dir or None,
+        install_adb=args.adb,
+        copy_mtp=args.mtp,
+        mtp_uri=args.mtp_uri,
+        dry_run=args.dry_run,
+        log_fn=print,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_workflow(args, s):
+    from . import handoff_workflow
+    act = args.action
+    if act == "list":
+        rows = handoff_workflow.list_workflows(s)
+        if not rows:
+            print("No auto_jobs, status_files, or workspace workflows configured.")
+            return 0
+        for w in rows:
+            print(f"  [{w.state}] {w.id}: {w.title} — {w.summary}")
+        return 0
+    if not args.workflow_id:
+        raise ValueError(f"workflow {act} requires a workflow ID (see: garlic-queue workflow list)")
+    if act == "start":
+        print(f"{OK} {handoff_workflow.start_workflow(s, args.workflow_id)}")
+        return 0
+    print(f"{OK} {handoff_workflow.stop_workflow(s, args.workflow_id)}")
+    return 0
 
 
 # --------------------------------------------------------------------------- parser
@@ -1075,7 +1314,8 @@ def build_parser():
     su = sub.add_parser("setup", aliases=["window"],
                         help="open the window: connect to your model, ask questions, run the queue, set up the consoles")
     su.add_argument("--light", action="store_true", help="light colors instead of the dark theme")
-    su.add_argument("--tab", help="the tab to show first, by its title: Connect, Ask, Jobs, Consoles or Guide")
+    su.add_argument("--dark", action="store_true", help="dark colors (default)")
+    su.add_argument("--tab", help="the tab to show first, by its title: Dashboard, Connect, Ask, Jobs, Models, Schedules, Consoles or Guide")
     su.set_defaults(func=cmd_setup)
 
     a = sub.add_parser("ask", help="ask one question and print the answer")
@@ -1135,7 +1375,7 @@ def build_parser():
     r.set_defaults(func=cmd_run)
 
     sub.add_parser("stop", help="ask a running runner to exit").set_defaults(func=cmd_stop)
-    for name, func in (("cancel", cmd_cancel), ("retry", cmd_retry)):
+    for name, func in (("cancel", cmd_cancel), ("retry", cmd_retry), ("hold", cmd_hold), ("release", cmd_release)):
         c = sub.add_parser(name, help=f"{name} a job")
         c.add_argument("job")
         c.set_defaults(func=func)
@@ -1152,15 +1392,30 @@ def build_parser():
                         "commas (default: the tool_profile setting)")
     m.set_defaults(func=cmd_mcp)
 
+    c3o = sub.add_parser("cod3-overnight", help="run overnight hands-off CoD3 PS3 / X360 oracle soak (no LLM)")
+    c3o.add_argument("--mode", default="x360", choices=["offline", "ps3", "x360", "both", "compare"])
+    c3o.add_argument("--hours", type=float, default=8.0)
+    c3o.add_argument("--loops", type=int, default=0)
+    c3o.add_argument("--cases-per-cycle", type=int, default=250)
+    c3o.add_argument("--seed", type=int, default=20261216)
+    c3o.set_defaults(func=cmd_cod3_overnight)
+
     o = sub.add_parser("oracle", help="check instructions on a real PS3 / Xbox 360 (the instruction oracle)",
                        description="Runs the oracle's own client with your console addresses and keys filled in. "
                                    "Anything after the command goes to it, e.g.: garlic-queue oracle exec --op fres "
                                    "--operands '{\"fb\":\"0x3ff8000000000000\"}'. Keys are never shown.")
     o.add_argument("oracle_command", choices=["status", "selftest", "exec", "record", "compare", "compare-all",
-                                              "sweep", "replay", "rust", "c", "verify"])
+                                              "sweep", "replay", "cases", "jobs", "stick", "update", "rust", "c", "verify"])
     o.add_argument("--on", choices=["ps3", "x360", "both"], help="which console (default: what the command needs)")
     o.add_argument("rest", nargs=argparse.REMAINDER, help="options for the oracle's client (see its --help)")
     o.set_defaults(func=cmd_oracle)
+
+    c3 = sub.add_parser("cod3-oracle", help="run CoD3-targeted PS3 / Xbox 360 oracle verification packs (no LLM)")
+    c3.add_argument("--mode", default="offline", choices=["offline", "ps3", "x360", "compare"])
+    c3.add_argument("--pack", default="all", choices=["all", "cod3_32bit_cr_carry", "cod3_fpu_nan_fpscr",
+                                                      "cod3_vmx_vmx128_shader", "cod3_d3d_vertex_packing",
+                                                      "cod3_mem_endian_cache"])
+    c3.set_defaults(func=cmd_cod3_oracle)
 
     fd = sub.add_parser("find", help="find the model servers on your home network (a laptop, a PC, a PS4) and "
                                      "follow a set-up server to its new address")
@@ -1229,6 +1484,60 @@ def build_parser():
     ws.set_defaults(func=cmd_wiki_search)
     wsub.add_parser("get-reader", help="download libzim into garlic-queue's own folder (optional: garlic-queue "
                                        "reads .zim files by itself too)").set_defaults(func=cmd_wiki_get_reader)
+    wsub.add_parser("updates", help="check official Kiwix HTTPS mirrors for newer Wikipedia / StackOverflow .zim files").set_defaults(
+        func=cmd_wiki_updates)
+    wd = wsub.add_parser("download", help="download a .zim file from an official Kiwix HTTPS mirror safely")
+    wd.add_argument("target", help="catalog id (see: wiki updates) or official Kiwix https:// URL")
+    wd.add_argument("dest", help="destination folder path")
+    wd.add_argument("--overwrite", action="store_true", help="allow overwriting an existing .zim file")
+    wd.set_defaults(func=cmd_wiki_download)
+
+    fl = sub.add_parser("fleet", aliases=["dashboard", "health"], help="show live LLM + Console Oracle fleet status")
+    fl.add_argument("--offline", action="store_true", help="skip live network probes")
+    fl.add_argument("--json", action="store_true", help="print JSON snapshot")
+    fl.set_defaults(func=cmd_fleet)
+
+    ks = sub.add_parser("killswitch", help="check, engage (on), or clear (off) the emergency Master Killswitch")
+    ks.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"])
+    ks.add_argument("--reason", default="", help="reason to record when turning ON")
+    ks.set_defaults(func=cmd_killswitch)
+
+    dp = sub.add_parser("deploy", help="safely deploy .xex / .pkg / .elf over private LAN to an ethernet console")
+    dp.add_argument("console_type", choices=["x360", "ps3", "ps4", "ps5", "ps2", "xbox", "wiiu", "switch"])
+    dp.add_argument("host", help="private LAN IP address of the console")
+    dp.add_argument("artifact", help="local .xex / .pkg / .elf / .bin / .xbe / .nro file path")
+    dp.add_argument("--port", type=bounded(1, 65535), default=None)
+    dp.add_argument("--method", choices=["ftp", "elfldr", "binloader", "netloader"], default="")
+    dp.add_argument("--remote-dir", default="")
+    dp.add_argument("--remote-filename", default="")
+    dp.add_argument("--user", default="anonymous")
+    dp.add_argument("--password", default="")
+    dp.add_argument("--dry-run", action="store_true")
+    dp.add_argument("--ps3-install", action="store_true", help="also request webMAN /install.ps3 after PS3 FTP upload")
+    dp.set_defaults(func=cmd_deploy)
+
+    apk = sub.add_parser("build-apk", help="build the Console Oracle Android companion APK")
+    apk.add_argument("--check", action="store_true", help="inspect Android SDK, Gradle, and APK status without building")
+    apk.add_argument("--work-dir", default="", help="override Android build/cache work directory")
+    apk.add_argument("--adb", action="store_true", help="install built APK via adb install -r")
+    apk.add_argument("--mtp", action="store_true", help="copy built APK to connected Android device via MTP")
+    apk.add_argument("--mtp-uri", default="", help="explicit mtp:// device URI (auto-detected if omitted)")
+    apk.add_argument("--dry-run", action="store_true", help="preview build command and paths without executing")
+    apk.set_defaults(func=cmd_build_apk)
+
+    wf = sub.add_parser("workflow", help="list, start, or stop offline automatic handoff workflows")
+    wf.add_argument("action", nargs="?", default="list", choices=["list", "start", "stop"])
+    wf.add_argument("workflow_id", nargs="?", default="")
+    wf.set_defaults(func=cmd_workflow)
+
+    rt = sub.add_parser("route", help="pick the cheapest local oracle/model tier for a prompt to save chat usage")
+    rt.add_argument("prompt", nargs="+", help="question, instruction, or decomp task to classify")
+    rt.add_argument("--target", default="", choices=["", "ps3", "x360", "ps4", "pc"])
+    rt.add_argument("--x360-ready", action="store_true", help="mark Xbox 360 oracle online instead of holding x360 ops")
+    rt.add_argument("--allow-cloud", action="store_true", help="allow tier3_cloud_escalate when prompt is complex")
+    rt.add_argument("--handover", action="store_true", help="print compact Handover Card summary")
+    rt.add_argument("--json", action="store_true", help="print routing decision as JSON")
+    rt.set_defaults(func=cmd_route)
     return p
 
 
@@ -1245,7 +1554,8 @@ def main(argv=None):
     try:
         s = config.load(args.config)
     except (OSError, ValueError, RuntimeError) as e:
-        if args.command not in ("doctor", "init", "setup", "window", "key", "shortcut", "connect"):
+        if args.command not in ("doctor", "init", "setup", "window", "key", "shortcut", "connect",
+                                "killswitch", "fleet", "dashboard", "health", "route"):
             print(f"settings problem: {e}\n(garlic-queue setup opens a window that fixes it, garlic-queue doctor "
                   "shows it too, and garlic-queue init --force writes a fresh settings file)", file=sys.stderr)
             return 2
@@ -1267,6 +1577,7 @@ def main(argv=None):
         print(f"note: no settings file yet, so garlic-queue is trying {s.base_url}. To choose your server, run "
               "garlic-queue setup (or double-click garlic.bat on Windows, ./garlic.sh on Linux)", file=sys.stderr)
     started = time.monotonic()
+    from . import killswitch
     try:
         code = args.func(args, s)
         log.info(f"{args.command} finished: exit code {code}, {time.monotonic() - started:.1f} s")
@@ -1274,6 +1585,10 @@ def main(argv=None):
     except InputProblem as e:
         log.warning(f"{args.command}: {e}")
         print(f"problem: {e}", file=sys.stderr)
+        return 2
+    except killswitch.KillswitchEngaged as e:
+        log.warning(f"{args.command}: {e}")
+        print(f"■ [KILL] {e}", file=sys.stderr)
         return 2
     except ValueError as e:
         log.warning(f"{args.command}: {e}", exc_info=logs.debug_on(s) or args.debug)
@@ -1302,3 +1617,12 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# --- garlic-queue read-only next-step helper ---
+def print_next_step_hint(app_dir=".", console_states=None):
+    """Print the single highest-priority next action without modifying any files."""
+    from . import next_step
+    step = next_step.recommend_next_step(app_dir, console_states=console_states)
+    print(next_step.format_next_step(step))
+    return step

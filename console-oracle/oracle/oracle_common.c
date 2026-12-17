@@ -7,10 +7,10 @@
 #include <math.h>
 #include "oracle_common.h"
 #ifndef ORACLE_HELPERS_ONLY
-#include "oracle_ops.h" /* generated: the op table and the snippets */
+#include "oracle_ops.h"  /* generated: the op table and the snippets */
 #include "oracle_page.h" /* generated from oracle/page.html */
 #endif /* ORACLE_HELPERS_ONLY */
-#include "link.h"           /* link_crc32 */
+#include "link.h"        /* link_crc32 */
 
 #ifndef ORACLE_HELPERS_ONLY
 extern const uint32_t oracle_snippets[];
@@ -27,6 +27,21 @@ const char oracle_table_hash[] = ORACLE_TABLE_HASH;
 const char oracle_target[] = ORACLE_TARGET;
 
 #endif /* ORACLE_HELPERS_ONLY */
+
+oracle_try_state_t oracle_try_ctx = {0, 0, 0, 0, 0, 0, 0};
+void (*oracle_input_poll_hook)(void) = NULL;
+
+int oracle_try_handle_exception(uint32_t vector, uint64_t *srr0, uint64_t srr1) {
+    if (!oracle_try_ctx.armed || !srr0) return 0;
+    oracle_try_ctx.trapped = 1;
+    oracle_try_ctx.vector = vector;
+    oracle_try_ctx.srr0 = *srr0;
+    oracle_try_ctx.srr1 = srr1;
+    oracle_try_ctx.trap_count += 1;
+    oracle_try_ctx.armed = 0;
+    *srr0 = oracle_try_ctx.resume_pc ? oracle_try_ctx.resume_pc : (*srr0 + 4u);
+    return 1;
+}
 
 /* Byte-order independent loads and stores (the wire format is big-endian). */
 __attribute__((unused)) static void be32_store(uint8_t *p, uint32_t v) {
@@ -188,9 +203,17 @@ static void mem_prepare(oracle_state_t *s, const oracle_op_t *o) {
 
 void oracle_run(oracle_state_t *s, uint32_t index) {
     const oracle_op_t *o = &oracle_ops[index];
+    const uint32_t *fn = oracle_snippets + (size_t)index * 2u;
     if (o->cls & ORACLE_MEM) mem_prepare(s, o);
     save_caller(s);
-    run_core(s, oracle_snippets + (size_t)index * 2u);
+    oracle_try_ctx.trapped = 0;
+    oracle_try_ctx.vector = 0;
+    oracle_try_ctx.srr0 = 0;
+    oracle_try_ctx.srr1 = 0;
+    oracle_try_ctx.resume_pc = (uint64_t)(uintptr_t)(fn + 1);
+    oracle_try_ctx.armed = 1;
+    run_core(s, fn);
+    oracle_try_ctx.armed = 0;
     restore_caller(s);
     if (o->cls & ORACLE_MEM) s->gpr[1] = 0; /* report the base as 0: the buffer's address means nothing to a client */
 }
@@ -209,10 +232,13 @@ static auth_slot_t *auth_slot(uint32_t ip, uint32_t now_ms) {
         if ((int32_t)(auth_slots[i].last_ms - oldest->last_ms) < 0) oldest = &auth_slots[i];
     }
     /* Never evict an address that is locked out right now. */
+    auth_slot_t *free_slot = NULL;
     for (int i = 0; i < AUTH_SLOTS; i++) {
         auth_slot_t *a = &auth_slots[i];
-        if (a->fails == 0 && (a->until_ms == 0 || (int32_t)(now_ms - a->until_ms) >= 0)) { oldest = a; break; }
+        if (a->fails == 0 && (a->until_ms == 0 || (int32_t)(now_ms - a->until_ms) >= 0)) { free_slot = a; break; }
     }
+    if (free_slot) oldest = free_slot;
+    else if (oldest->until_ms && (int32_t)(now_ms - oldest->until_ms) < 0) return oldest;
     memset(oldest, 0, sizeof(*oldest));
     oldest->ip = ip;
     oldest->last_ms = now_ms;
@@ -430,15 +456,26 @@ int json_get_f64(const char *json, const char *key, double *out) {
     return 1;
 }
 
-/* Float operands keep their exact bits: 0x + 16 hex digits go straight in. */
+/* Float operands keep their exact bits: 0x + 16 hex digits go straight in; 0x + 8 widens bit-exact (sNaN/denormal safe). */
 __attribute__((unused)) static int json_get_fbits(const char *json, const char *key, uint64_t *bits) {
     char tmp[48] = {0};
     if (!json_raw_token(json, key, tmp, sizeof(tmp))) return 0;
-    if (tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X') && strlen(tmp) == 18) {
-        uint8_t raw[8];
-        if (parse_hex_any(tmp, raw, 8) != 8) return -1;
-        *bits = be64_load(raw);
-        return 1;
+    if (tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X')) {
+        size_t tlen = strlen(tmp);
+        if (tlen == 18) {
+            uint8_t raw[8];
+            if (parse_hex_any(tmp, raw, 8) != 8) return -1;
+            *bits = be64_load(raw);
+            return 1;
+        }
+#ifndef ORACLE_HELPERS_ONLY
+        if (tlen == 10) {
+            uint8_t raw[4];
+            if (parse_hex_any(tmp, raw, 4) != 4) return -1;
+            *bits = oracle_f32_to_f64_bits(be32_load(raw));
+            return 1;
+        }
+#endif
     }
     double d;
     if (!json_get_f64(json, key, &d)) return -1;
@@ -500,9 +537,9 @@ static void state_defaults(oracle_state_t *s) {
 static int parse_request(const char *body, oracle_state_t *s, oracle_reply_t *r) {
     char op[32];
     if (!json_get_str(body, "op", op, sizeof(op))) { reply_json(r, 400, "{\"error\":\"missing op\"}"); return -1; }
-    int imm[2] = {0, 0};
-    int nimm = json_get_imm(body, imm, 2);
-    if (nimm < 0) { reply_json(r, 400, "{\"error\":\"bad imm (a number or a list of up to 2)\"}"); return -1; }
+    int imm[3] = {0, 0, 0};
+    int nimm = json_get_imm(body, imm, 3);
+    if (nimm < 0) { reply_json(r, 400, "{\"error\":\"bad imm (a number or a list of up to 3)\"}"); return -1; }
     int idx = oracle_find_op(op, nimm, imm);
     if (idx < 0) {
         reply_json(r, 404, "{\"error\":\"no such op on this console (name and imm must match /ops)\"}");
@@ -602,6 +639,7 @@ static int handle_exec_json(const char *body, oracle_reply_t *r) {
     char immtxt[32] = "[]";
     if (o->nimm == 1) snprintf(immtxt, sizeof(immtxt), "[%d]", o->imm[0]);
     if (o->nimm == 2) snprintf(immtxt, sizeof(immtxt), "[%d,%d]", o->imm[0], o->imm[1]);
+    if (o->nimm == 3) snprintf(immtxt, sizeof(immtxt), "[%d,%d,%d]", o->imm[0], o->imm[1], o->imm[2]);
     snprintf(json_out, sizeof(json_out),
         "{\"target\":\"%s\",\"op\":\"%s\",\"imm\":%s,\"index\":%d,\"word\":\"0x%08x\","
         "\"vd\":\"%s\",\"va\":\"%s\",\"vb\":\"%s\",\"vc\":\"%s\","
@@ -658,6 +696,7 @@ static int handle_exec_bin(const uint8_t *body, size_t len, oracle_reply_t *r) {
         memcpy(&s.mem_flags, in + 92, 4);
 
         oracle_run(&s, idx); /* a memory entry starts from the 00 01 .. FF buffer */
+        if ((k & 63u) == 63u && oracle_input_poll_hook) oracle_input_poll_hook();
 
         uint32_t fpscr_out = (uint32_t)s.fpscr_out, vscr_out, word = oracle_ops[idx].word;
         uint32_t mem_crc = (oracle_ops[idx].cls & ORACLE_MEM) ? link_crc32(0, oracle_scratch, ORACLE_SCRATCH_SIZE) : 0;
@@ -733,31 +772,7 @@ static int handle_exec_mem(const uint8_t *body, size_t len, oracle_reply_t *r) {
     return 1;
 }
 
-/* ---------------------------------------------------------------- /sweep
- *
- * The console makes the inputs itself, runs `count` cases and returns one
- * 64-bit hash of the results, so millions of cases cost one small request.
- * oracle/sweep.py reproduces any case's inputs and the hash bit for bit; the
- * client narrows a mismatch down to single cases with /exec-bin.
- *
- * mode "random":  case i's operands come from a counter-based generator
- *                 (splitmix64 of seed and i), with about 1 in 8 values taken
- *                 from the edge tables. Only the register kinds the op uses
- *                 are generated; the rest keep the request's values.
- * mode "counter": operand `field` gets counter c = (start + i) mod 2^32:
- *                 vector lanes c*4+0..3 (so 2^30 cases cover every 32-bit
- *                 value), floats the float32 bit pattern c widened to double,
- *                 integers c. Everything else keeps the request's values.
- *
- * Masks (optional, "mask_vd" "mask_vscr" "mask_fd" "mask_fpscr" "mask_rd"
- * "mask_xer" "mask_cr", each a number or "0x..." string): each output word
- * is ANDed with its mask before it is hashed, so a model that keeps only some
- * bits (no FPSCR, CR0 but not the rest of CR, the low word of a result the
- * ISA defines only there) can be compared at full speed. Missing masks are all
- * ones, which hashes exactly like a request without masks. The reply says
- * "masked": true and echoes them, so a client can tell an older program (which
- * ignores them) from this one; /api/status says "sweep_masks": true.
- */
+/* ---------------------------------------------------------------- /sweep */
 #define SWEEP_MAX_COUNT (1u << 26)
 
 static inline uint64_t mix64(uint64_t z) {
@@ -888,6 +903,11 @@ uint64_t oracle_sweep_masked(const oracle_state_t *base, uint32_t index, int cou
         else sweep_fill_random(&s, o, seed, start + i);
         run_core(&s, fn);
         h = oracle_sweep_hash_case_masked(h, &s, o->cls, m);
+        if ((i & 4095u) == 4095u && oracle_input_poll_hook) {
+            restore_caller(&saved);
+            oracle_input_poll_hook();
+            save_caller(&saved);
+        }
     }
     restore_caller(&saved);
     return h;
@@ -895,7 +915,7 @@ uint64_t oracle_sweep_masked(const oracle_state_t *base, uint32_t index, int cou
 
 /* Runs a sweep request. Returns 0 and fills the results, or -1 with the error reply in *r. */
 static const char *const sweep_mask_keys[7] = {"mask_vd", "mask_vscr", "mask_fd", "mask_fpscr", "mask_rd",
-                                                "mask_xer", "mask_cr"};
+                                               "mask_xer", "mask_cr"};
 
 /* Reads the optional masks. Returns 1 when any was given, 0 when none, -1 when one isn't a number. */
 static int sweep_parse_masks(const char *body, oracle_sweep_masks_t *m) {
@@ -971,19 +991,19 @@ static int handle_sweep(const char *body, oracle_reply_t *r) {
     snprintf(oracle_last_call, sizeof(oracle_last_call), "sweep %s, %llu cases%s", o->name,
              (unsigned long long)count, masked ? ", masked" : "");
     int n = snprintf(json_out, sizeof(json_out),
-             "{\"target\":\"%s\",\"op\":\"%s\",\"index\":%d,\"mode\":\"%s\",\"field\":\"%s\","
-             "\"seed\":\"0x%016llx\",\"start\":%llu,\"count\":%llu,\"hash\":\"0x%016llx\",\"ms\":%u,"
-             "\"masked\":%s",
-             oracle_target, o->name, idx, field >= 0 ? "counter" : "random", field >= 0 ? names[field] : "",
-             (unsigned long long)seed, (unsigned long long)start, (unsigned long long)count,
-             (unsigned long long)h, (unsigned)ms, masked ? "true" : "false");
+        "{\"target\":\"%s\",\"op\":\"%s\",\"index\":%d,\"mode\":\"%s\",\"field\":\"%s\","
+        "\"seed\":\"0x%016llx\",\"start\":%llu,\"count\":%llu,\"hash\":\"0x%016llx\",\"ms\":%u,"
+        "\"masked\":%s",
+        oracle_target, o->name, idx, field >= 0 ? "counter" : "random", field >= 0 ? names[field] : "",
+        (unsigned long long)seed, (unsigned long long)start, (unsigned long long)count,
+        (unsigned long long)h, (unsigned)ms, masked ? "true" : "false");
     if (masked && n > 0 && (size_t)n < sizeof(json_out))
         n += snprintf(json_out + n, sizeof(json_out) - (size_t)n,
-                      ",\"masks\":{\"vd\":\"0x%016llx\",\"vscr\":\"0x%016llx\",\"fd\":\"0x%016llx\","
-                      "\"fpscr\":\"0x%016llx\",\"rd\":\"0x%016llx\",\"xer\":\"0x%016llx\",\"cr\":\"0x%016llx\"}",
-                      (unsigned long long)m.vd, (unsigned long long)m.vscr, (unsigned long long)m.fd,
-                      (unsigned long long)m.fpscr, (unsigned long long)m.rd, (unsigned long long)m.xer,
-                      (unsigned long long)m.cr);
+            ",\"masks\":{\"vd\":\"0x%016llx\",\"vscr\":\"0x%016llx\",\"fd\":\"0x%016llx\","
+            "\"fpscr\":\"0x%016llx\",\"rd\":\"0x%016llx\",\"xer\":\"0x%016llx\",\"cr\":\"0x%016llx\"}",
+            (unsigned long long)m.vd, (unsigned long long)m.vscr, (unsigned long long)m.fd,
+            (unsigned long long)m.fpscr, (unsigned long long)m.rd, (unsigned long long)m.xer,
+            (unsigned long long)m.cr);
     if (n > 0 && (size_t)n < sizeof(json_out) - 1) {
         json_out[n++] = '}';
         json_out[n] = '\0';
@@ -1148,27 +1168,27 @@ size_t oracle_batch_compact(const uint8_t *in, size_t len, uint8_t *out, size_t 
 
 typedef struct {
     const char *op;
-    uint32_t vin[4];   /* every lane of vD vA vB vC (float bits) */
-    uint64_t fin[4];   /* fD fA fB fC bits */
-    uint64_t rin[4];   /* rD rA rB rC */
-    int out_kind;      /* 0 vector lane 0..3 all equal, 1 float fD, 2 integer rD */
+    uint32_t vin[4]; /* every lane of vD vA vB vC (float bits) */
+    uint64_t fin[4]; /* fD fA fB fC bits */
+    uint64_t rin[4]; /* rD rA rB rC */
+    int out_kind;    /* 0 vector lane 0..3 all equal, 1 float fD, 2 integer rD */
     uint64_t want;
 } selftest_case_t;
 
 /* Exact results, so every console must give them bit for bit. */
 static const selftest_case_t selftest_cases[] = {
-    {"fadd",   {0}, {0, 0x3FF8000000000000ull, 0x4002000000000000ull, 0}, {0}, 1, 0x400E000000000000ull}, /* 1.5+2.25 */
-    {"fmul",   {0}, {0, 0x4008000000000000ull, 0, 0x3FE0000000000000ull}, {0}, 1, 0x3FF8000000000000ull}, /* 3*0.5 */
-    {"fsqrt",  {0}, {0, 0, 0x4002000000000000ull, 0}, {0}, 1, 0x3FF8000000000000ull},                     /* sqrt 2.25 */
-    {"add.",   {0}, {0}, {0, 2, 3, 0}, 2, 5},
+    {"fadd", {0}, {0, 0x3FF8000000000000ull, 0x4002000000000000ull, 0}, {0}, 1, 0x400E000000000000ull}, /* 1.5+2.25 */
+    {"fmul", {0}, {0, 0x4008000000000000ull, 0, 0x3FE0000000000000ull}, {0}, 1, 0x3FF8000000000000ull}, /* 3*0.5 */
+    {"fsqrt", {0}, {0, 0, 0x4002000000000000ull, 0}, {0}, 1, 0x3FF8000000000000ull},                    /* sqrt 2.25 */
+    {"add.", {0}, {0}, {0, 2, 3, 0}, 2, 5},
     {"mullw.", {0}, {0}, {0, 7, 6, 0}, 2, 42},
-    {"vaddfp", {0, 0x3F800000u, 0x40000000u, 0}, {0}, {0}, 0, 0x40400000u},                                /* 1+2 */
-    {"vmaddfp", {0, 0x40000000u, 0x3F800000u, 0x41200000u}, {0}, {0}, 0, 0x41A80000u},                     /* 2*10+1 */
-    {"vmaddfp128", {0x3F800000u, 0x40000000u, 0x41200000u, 0}, {0}, {0}, 0, 0x41A80000u},                  /* 360: 2*10+1 */
+    {"vaddfp", {0, 0x3F800000u, 0x40000000u, 0}, {0}, {0}, 0, 0x40400000u},                              /* 1+2 */
+    {"vmaddfp", {0, 0x40000000u, 0x3F800000u, 0x41200000u}, {0}, {0}, 0, 0x41A80000u},                   /* 2*10+1 */
+    {"vmaddfp128", {0x3F800000u, 0x40000000u, 0x41200000u, 0}, {0}, {0}, 0, 0x41A80000u},                /* 360: 2*10+1 */
     /* 360 memory entries, on the 00 01 .. FF buffer (rB = offset) */
-    {"lwbrx",  {0}, {0}, {0, 0, 4, 0}, 2, 0x07060504u},
-    {"lhbrx",  {0}, {0}, {0, 0, 2, 0}, 2, 0x0302u},
-    {"ldx",    {0}, {0}, {0, 0, 8, 0}, 2, 0x08090A0B0C0D0E0Full},
+    {"lwbrx", {0}, {0}, {0, 0, 4, 0}, 2, 0x07060504u},
+    {"lhbrx", {0}, {0}, {0, 0, 2, 0}, 2, 0x0302u},
+    {"ldx", {0}, {0}, {0, 0, 8, 0}, 2, 0x08090A0B0C0D0E0Full},
 };
 
 int oracle_selftest(char *msg, size_t n) {
@@ -1264,10 +1284,10 @@ int oracle_route(const char *head, const uint8_t *body, size_t body_len, oracle_
     }
     if (strncmp(head, "GET /ops ", 9) == 0) {
         snprintf(json_out, sizeof(json_out),
-                 "{\"target\":\"%s\",\"model\":\"%s\",\"hash\":\"%s\",\"count\":%u,\"record_size\":%d,"
-                 "\"max_batch\":%d,\"mem_record_size\":%d,\"mem_max_batch\":%d}",
-                 oracle_target, oracle_model(), oracle_table_hash, oracle_num_ops, ORACLE_REC_SIZE, ORACLE_MAX_BATCH,
-                 ORACLE_MEM_REC_SIZE, ORACLE_MEM_MAX_BATCH);
+            "{\"target\":\"%s\",\"model\":\"%s\",\"hash\":\"%s\",\"count\":%u,\"record_size\":%d,"
+            "\"max_batch\":%d,\"mem_record_size\":%d,\"mem_max_batch\":%d}",
+            oracle_target, oracle_model(), oracle_table_hash, oracle_num_ops, ORACLE_REC_SIZE, ORACLE_MAX_BATCH,
+            ORACLE_MEM_REC_SIZE, ORACLE_MEM_MAX_BATCH);
         return reply_json(r, 200, json_out);
     }
     if (strncmp(head, "POST /exec ", 11) == 0) {

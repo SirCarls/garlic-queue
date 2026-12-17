@@ -396,7 +396,7 @@ class ClientTests(TempDirCase):
         (both / "xenon.elf").write_bytes(b"\x7fELF")
         self.assertIsNone(xell_problem(both))
         core = (ROOT_DIR / "console-oracle" / "ps3_oracle_core.py").read_text(encoding="utf-8")
-        self.assertIn('dest = usb / "xenon.elf"', core)
+        self.assertIn('usb_safety.safe_copy_file(X360_ELF, usb, "xenon.elf")', core)
         self.assertIn('X360_ELF = X360_DIR / "xenon_oracle.elf32"', core)
         for shown in ("xenon.elf", "xenon_oracle.elf32", *XELL_FIRST):
             self.assertIn(shown, X360_LAYOUT)
@@ -454,11 +454,13 @@ class ClientTests(TempDirCase):
             self.assertIsNotNone(settings, message)
             self.assertEqual(settings.model, "fake")
             self.assertIn("Connected", message)
-            with mock.patch.object(gui, "LOCAL_SERVERS", (("Nothing", "http://127.0.0.1:9"),)):
+            with mock.patch.object(gui, "LOCAL_SERVERS", (("Nothing", "http://127.0.0.1:9"),)), \
+                    mock.patch.object(gui.find_servers, "scan", return_value=[]):
                 settings, message = gui.connect(base, "")
             self.assertIsNone(settings)
             self.assertIn("couldn't find a model program", message)
-            with mock.patch.object(gui, "LOCAL_SERVERS", (("Nothing", "http://127.0.0.1:9"), ("Fake", srv.url))):
+            with mock.patch.object(gui, "LOCAL_SERVERS", (("Nothing", "http://127.0.0.1:9"), ("Fake", srv.url))), \
+                    mock.patch.object(gui.find_servers, "scan", return_value=[]):
                 settings, message = gui.connect(base, "")
             self.assertIn("Connected to Fake", message)
             settings, message = gui.connect(base, "127.0.0.1:9")
@@ -634,6 +636,7 @@ class QueueTests(TempDirCase):
                 pass
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeConsole)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         port = httpd.server_address[1]
         with tempfile.TemporaryDirectory() as d:
@@ -1026,7 +1029,7 @@ class QueueTests(TempDirCase):
 
         def step_then_stop(job):
             store.stop_file.write_text("stop")
-            orig(job)
+            return orig(job)
         r.run_one_step = step_then_stop
         self.assertEqual(r.run(), 1)
 

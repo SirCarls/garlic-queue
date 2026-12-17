@@ -104,6 +104,11 @@ def setup(settings, debug=False, to_terminal=None):
         terminal.addFilter(_MaskSecrets())
         root.addHandler(terminal)
     _state["folder"], _state["debug"] = target, debug
+    # LOGS_SAFEGUARD_V1: rebind console_logger if setup() changed folder
+    clog = logging.getLogger("garlic_queue_console")
+    for ch in list(clog.handlers):
+        clog.removeHandler(ch)
+        ch.close()
     _catch_crashes()
     return target
 
@@ -180,4 +185,10 @@ def write_report(sections):
     for name in (MAIN_LOG, CONSOLE_LOG):
         parts += [f"===== last lines of {name}", *tail(name, 300), ""]
     path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    try:
+        old_reports = sorted(_state["folder"].glob("debug-report-*.txt"))
+        for stale in old_reports[:-10]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
     return path

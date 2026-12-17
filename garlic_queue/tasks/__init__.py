@@ -14,8 +14,9 @@ Register a new type by adding it to TASK_TYPES (or call register()).
 from .qa import QATask
 from .review_loop import ReviewLoopTask
 from .log_triage import LogTriageTask
+from .cod3_oracle import Cod3OracleTask
 
-TASK_TYPES = {t.kind: t for t in (QATask, ReviewLoopTask, LogTriageTask)}
+TASK_TYPES = {t.kind: t for t in (QATask, ReviewLoopTask, LogTriageTask, Cod3OracleTask)}
 
 
 def register(task_class):
