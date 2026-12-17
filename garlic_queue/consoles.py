@@ -12,6 +12,7 @@ Where things come from:
   the oracle's builder. Keys are only handed to the oracle's client in its environment: never on a command line,
   never printed, never written anywhere, and wiped from any output shown.
 """
+from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
@@ -258,6 +259,114 @@ def all_consoles(settings, environ=None):
     return out
 
 
+@dataclass(frozen=True)
+class ConsoleUnit:
+    """Immutable OOP view of one configured console instance (supports multiple units of the same family)."""
+    id: str
+    family: str
+    label: str
+    url: str
+    host: str
+    port: int
+    enabled: bool = True
+    api_key_file: str = ""
+    api_key_env: str = ""
+    ftp_port: int = 21
+    deploy_path: str = ""
+    usb_path: str = ""
+
+
+class ConsoleFleet:
+    """OOP fleet registry for multiple consoles of the same or different families."""
+
+    def __init__(self, settings, environ=None):
+        self.settings = settings
+        self.environ = environ
+        self._raw = all_consoles(settings, environ)
+        self._units: dict[str, ConsoleUnit] = {}
+        for cid, info in self._raw.items():
+            url = str(info.get("url") or "").strip()
+            parts = urllib.parse.urlsplit(url) if url else None
+            host = (parts.hostname or "") if parts else ""
+            port = int(parts.port or 8080) if (parts and parts.port) else 8080
+            fam = str(info.get("type") or cid).strip().lower()
+            default_ftp = 2121 if fam == "ps4" else (5000 if fam == "switch" else 21)
+            self._units[cid] = ConsoleUnit(
+                id=cid,
+                family=fam,
+                label=str(info.get("label") or cid),
+                url=url,
+                host=host,
+                port=port,
+                enabled=bool(info.get("enabled", True)),
+                api_key_file=str(info.get("api_key_file") or ""),
+                api_key_env=str(info.get("api_key_env") or ""),
+                ftp_port=int(info.get("ftp_port") or default_ftp),
+                deploy_path=str(info.get("deploy_path") or ""),
+                usb_path=str(info.get("usb_path") or ""),
+            )
+
+    def units(self, *, enabled_only: bool = False) -> list[ConsoleUnit]:
+        items = list(self._units.values())
+        return [u for u in items if u.enabled] if enabled_only else items
+
+    def get(self, console_id: str) -> ConsoleUnit | None:
+        return self._units.get(str(console_id or "").strip().lower())
+
+    def by_family(self, family: str, *, enabled_only: bool = False) -> list[ConsoleUnit]:
+        fam = str(family or "").strip().lower()
+        return [u for u in self.units(enabled_only=enabled_only) if u.family == fam or u.id == fam]
+
+    def resolve_key(self, console_id: str) -> str:
+        u = self.get(console_id)
+        env_map = os.environ if self.environ is None else self.environ
+        if u is not None:
+            if u.api_key_env and env_map.get(u.api_key_env):
+                return env_map[u.api_key_env].strip()
+            if u.api_key_file:
+                try:
+                    return Path(self.settings.resolved(u.api_key_file)).read_text(encoding="utf-8-sig").splitlines()[0].strip()
+                except (OSError, IndexError):
+                    pass
+        keys_map = _keys(self.settings, self.environ)
+        cid = str(console_id or "").strip().lower()
+        fam = u.family if u is not None else cid
+        return keys_map.get(cid) or keys_map.get(fam) or ""
+
+    def pick_unit(
+        self,
+        target: str,
+        *,
+        busy: set[str] | frozenset[str] = frozenset(),
+        killed: set[str] | frozenset[str] = frozenset(),
+        exact_only: bool = False,
+    ) -> str | None:
+        """Pick an available concrete unit ID for `target` (exact unit ID or family like 'ps3'/'x360')."""
+        t = str(target or "").strip().lower()
+        if not t:
+            return None
+        blocked = set(busy) | set(killed)
+        exact = self.get(t)
+        if exact_only:
+            if exact is not None:
+                return exact.id if (exact.enabled and exact.id not in blocked) else None
+            return t if t not in blocked else None
+        family_units = self.by_family(t, enabled_only=True)
+        if exact is not None and (t not in ("ps3", "x360", "ps4", "ps5", "ps2", "xbox", "switch", "wiiu") or len(family_units) <= 1):
+            return exact.id if (exact.enabled and exact.id not in blocked) else None
+        for u in family_units:
+            if u.id not in blocked:
+                return u.id
+        if not family_units and t not in blocked:
+            return t
+        return None
+
+
+def fleet(settings, environ=None) -> ConsoleFleet:
+    """Return an OOP ConsoleFleet for `settings`."""
+    return ConsoleFleet(settings, environ)
+
+
 def detect_conflicts(settings, environ=None):
     """Detect IP:port, ID, or slot collisions across unlimited configured console oracles (zero silent overwrites)."""
     items = all_consoles(settings, environ)
@@ -495,9 +604,16 @@ def why_silent(host, port, port_open=None, check_webman=True):
     return "offline"
 
 
-def console_status(settings, which, environ=None, opener=None, timeout=2, port_open=None):
+def console_status(settings, which, environ=None, opener=None, timeout=3.5, port_open=None):
     """{"state": one of the words above, "model": the board it reports when online}. Sends the key only to a
     private-network address, with no proxy and no redirects. Supports both legacy `ps3`/`x360` and `[consoles.<id>]`."""
+    try:
+        cks = killswitch.console_status(settings, which)
+        if cks["engaged"]:
+            return {"state": "kill", "detail": cks["reason"] or f"{which.upper()} Killswitch ON"}
+    except ValueError:
+        if killswitch.is_engaged(settings):
+            return {"state": "kill", "detail": killswitch.reason(settings) or "Master Killswitch ON"}
     all_found = all_consoles(settings, environ)
     found = all_found.get(which)
     if not found or not found.get("enabled", True):
@@ -518,11 +634,13 @@ def console_status(settings, which, environ=None, opener=None, timeout=2, port_o
     try:
         if not key:
             with opener(urllib.request.Request(found["url"] + "/", method="GET"), timeout=timeout) as r:
-                r.read(256)
+                with killswitch.track_transfer(r, label=found["url"], kind="http", settings=settings, console_id=which):
+                    r.read(256)
             return {"state": "no-key"}
         req = urllib.request.Request(found["url"] + "/api/status", headers={"X-API-Key": key}, method="GET")
         with opener(req, timeout=timeout) as r:
-            status = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
+            with killswitch.track_transfer(r, label=found["url"] + "/api/status", kind="http", settings=settings, console_id=which):
+                status = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         return {"state": {401: "wrong-key", 403: "wrong-key", 429: "locked"}.get(e.code, f"http-{e.code}")}
     except Exception:  # noqa: BLE001 - any other failure means "not answering right now": say why if we can
@@ -542,6 +660,7 @@ LIGHT = {"online": ("ok", "online"), "rebuild": ("warn", "old app"), "wrong-key"
          "locked": ("warn", "locked out"), "no-key": ("warn", "no key"), "offline": ("bad", "offline"),
          "busy": ("ok", "online, busy with another program (it takes turns)"),
          "app-closed": ("bad", "on, but the oracle app isn't open"),
+         "kill": ("bad", "stopped (Killswitch ON)"),
          "unset": ("idle", "not set up"), "unused": ("idle", "not used"), "checking": ("idle", "checking")}
 
 
@@ -563,29 +682,43 @@ def status_lines(settings, environ=None, opener=None):
 
 
 def client_command(settings, command, args=(), on=None, environ=None):
-    """(argv, env) to run the oracle's client. `on` is "ps3", "x360" or "both" (default: what the command needs).
-    Console addresses are added unless args already name them. Keys go in env only."""
+    """(argv, env) to run the oracle's client. `on` may be 'ps3', 'x360', 'both', or any concrete console_id
+    from `[consoles.<id>]` (e.g. 'ps3_2', 'x360_2'). Keys go in env only."""
     folder = oracle_folder(settings)
     if not folder:
         raise ValueError(oracle_problem(settings))
     environ = dict(os.environ if environ is None else environ)
+    fl = ConsoleFleet(settings, environ)
     found = consoles(settings, environ)
     args = list(args)
     if command not in ("rust", "c", "verify") and not any(a in ("--ps3", "--x360") for a in args):
         if on in (None, "", "auto"):
             on = "both" if command in ("selftest", "compare", "compare-all") else \
                  ("x360" if "x360" in found else "ps3")
-        wanted = ["ps3", "x360"] if on == "both" else [on]
-        missing = [w for w in wanted if w not in found or not found[w]["url"]]
+        wanted = ["ps3", "x360"] if on == "both" else [str(on).strip().lower()]
+        resolved_pairs: list[tuple[str, str, str]] = []  # (unit_id, family_flag, url)
+        missing: list[str] = []
+        for w in wanted:
+            u = fl.get(w)
+            if u is not None and u.url:
+                flag = u.family if u.family in ("ps3", "x360") else w
+                resolved_pairs.append((u.id, flag, u.url))
+            elif w in found and found[w].get("url"):
+                resolved_pairs.append((w, w, found[w]["url"]))
+            else:
+                missing.append(w)
         if command in ("compare", "compare-all") and missing:
             raise ValueError("comparing needs both consoles' addresses; missing: "
-                             + ", ".join(NAMES[w] for w in missing))
-        wanted = [w for w in wanted if w not in missing] if on == "both" else wanted
-        if not wanted or any(w in missing for w in wanted):
-            raise ValueError("no address for " + " or ".join(NAMES[w] for w in (missing or ["ps3"]))
+                             + ", ".join(NAMES.get(w, w) for w in missing))
+        if not resolved_pairs or (on != "both" and missing):
+            raise ValueError("no address for " + " or ".join(NAMES.get(w, w) for w in (missing or ["ps3"]))
                              + ": run the oracle builder, or set ps3_url / x360_url")
-        for w in wanted:
-            args += [f"--{w}", found[w]["url"]]
+        for uid, flag, url in resolved_pairs:
+            args += [f"--{flag}", url]
+            if flag in KEY_ENV:
+                ukey = fl.resolve_key(uid)
+                if ukey:
+                    environ[KEY_ENV[flag]] = ukey
     for which, key in _keys(settings, environ).items():
         if key and not environ.get(KEY_ENV[which]):
             environ[KEY_ENV[which]] = key
@@ -596,21 +729,49 @@ def run_client(settings, command, args=(), on=None, timeout=None, environ=None):
     """Runs the oracle's client and returns (exit code, output). Enforces Killswitch & per-console locks."""
     killswitch.assert_active(settings, f"run console oracle {command}")
     argv, env = client_command(settings, command, args, on, environ)
+    fl = ConsoleFleet(settings, env)
     keys = [k for k in _keys(settings, env).values() if k]
+    if on and on not in ("both", "auto", ""):
+        uk = fl.resolve_key(str(on))
+        if uk:
+            keys.append(uk)
     for key in keys:
         logs.add_secret(key)
     log = logs.get("oracle")
     log.info(f"oracle client: {' '.join(argv[3:])}")  # the console addresses and options; keys are in env
-    found = consoles(settings, env)
-    target_key = on or ("x360" if "--x360" in argv else ("ps3" if "--ps3" in argv else "oracle"))
-    target_url = (found.get(target_key) or {}).get("url")
+    target_key = str(on).strip().lower() if on else ("x360" if "--x360" in argv else ("ps3" if "--ps3" in argv else "oracle"))
+    if target_key == "both":
+        for cid in ("ps3", "x360"):
+            killswitch.assert_console_active(settings, cid, f"run console oracle {command}")
+    elif target_key not in ("", "oracle", "auto"):
+        killswitch.assert_console_active(settings, target_key, f"run console oracle {command}")
+    u_target = fl.get(target_key)
+    target_url = u_target.url if u_target is not None else (consoles(settings, env).get(target_key) or {}).get("url")
     locks = _acquire_console_lock(settings, target_key, target_url)
     started = time.monotonic()
     try:
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=str(oracle_folder(settings)),
-                                  timeout=timeout or TIMEOUTS.get(command, 600))
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=str(oracle_folder(settings)),
+                close_fds=True,
+            )
+            tag_cid = target_key if target_key not in ("", "oracle", "auto", "both") else ""
+            with killswitch.track_transfer(
+                proc, label=f"oracle:{command}", kind="subprocess", settings=settings, console_id=tag_cid
+            ):
+                out_s, err_s = proc.communicate(timeout=timeout or TIMEOUTS.get(command, 600))
+            done = subprocess.CompletedProcess(argv, proc.returncode, out_s, err_s)
         except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.communicate(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
             log.warning(f"oracle client {command}: stopped after {timeout or TIMEOUTS.get(command, 600)} s")
             console_use.record(settings.data_path, command, argv[4:], ok=False)
             return 124, f"the oracle's {command} took longer than {timeout or TIMEOUTS.get(command, 600)} s and was stopped"

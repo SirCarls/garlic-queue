@@ -316,11 +316,13 @@ def _deploy_console_file_via_ftp(
     username = ctx.fields[user_field].get().strip() if user_field and user_field in ctx.fields else None
     password = ctx.fields[pass_field].get() if pass_field and pass_field in ctx.fields else None
     try:
+        target_uid = (ctx.active_unit_id() if callable(getattr(ctx, "active_unit_id", None)) else "") or deploy_target
         dry = console_deploy.deploy_artifact(
             s_now,
             deploy_target,
             host,
             picked,
+            console_id=target_uid,
             remote_dir=eff_rdir,
             remote_filename=eff_rname,
             username=username or None,
@@ -345,7 +347,7 @@ def _deploy_console_file_via_ftp(
     ctx.run_bg(
         f"Deploy {plan['console_type'].upper()} via FTP",
         lambda: ctx.push_line(
-            f"[OK] {console_deploy.deploy_artifact(s_now, deploy_target, host, picked, remote_dir=eff_rdir, remote_filename=eff_rname, username=username or None, password=password, ftp_profile=ftp_profile, dry_run=False, trigger_ps3_install=trigger_ps3_install)['message']}"
+            f"[OK] {console_deploy.deploy_artifact(s_now, deploy_target, host, picked, console_id=target_uid, remote_dir=eff_rdir, remote_filename=eff_rname, username=username or None, password=password, ftp_profile=ftp_profile, dry_run=False, trigger_ps3_install=trigger_ps3_install)['message']}"
         ),
     )
 

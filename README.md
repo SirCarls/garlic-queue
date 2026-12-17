@@ -84,21 +84,21 @@ All UI tabs, CLI tools, launchers, and release builds follow **[docs/DESIGN-STAN
 
 *Sanitized demo views captured against an isolated profile (no personal IPs, paths, or keys).*
 
-| Fleet Dashboard & Killswitch | Connect & AI Priority Order |
+| Fleet Dashboard & Persistent Killswitch | Jobs Queue, Filters & Cancel/Remove |
 |---|---|
-| ![Fleet Dashboard & Killswitch](docs/screenshots/dashboard.png) | ![Connect & AI Priority Order](docs/screenshots/connect.png) |
+| ![Fleet Dashboard & Persistent Killswitch](docs/screenshots/dashboard.png) | ![Jobs Queue, Filters & Cancel/Remove](docs/screenshots/jobs.png) |
 
-| Add Unlimited AI & Focus-Masked Key | Models, Thermal Slowdown & Live Stream |
+| Connect & AI Priority Order | Add Unlimited AI & Focus-Masked Key |
 |---|---|
-| ![Add Unlimited AI & Focus-Masked Key](docs/screenshots/add_ai_wizard.png) | ![Models, Thermal Slowdown & Live Stream](docs/screenshots/models.png) |
+| ![Connect & AI Priority Order](docs/screenshots/connect.png) | ![Add Unlimited AI & Focus-Masked Key](docs/screenshots/add_ai_wizard.png) |
 
-| Ask Tab | Offline Wikipedia / StackOverflow / SMB & Kiwix Updates |
+| Models, Thermal Slowdown & Live Stream | Ask Tab |
 |---|---|
-| ![Ask Tab](docs/screenshots/ask.png) | ![Offline Knowledge Sources](docs/screenshots/zim_manager.png) |
+| ![Models, Thermal Slowdown & Live Stream](docs/screenshots/models.png) | ![Ask Tab](docs/screenshots/ask.png) |
 
-### Console Oracles & Remote Network Deploy
-
-![Console Oracles & Remote Network Deploy](docs/screenshots/consoles_deploy.png)
+| Offline Wikipedia / StackOverflow / SMB & Kiwix Updates | Console Studio, Per-Console Killswitch & FTP Deploy |
+|---|---|
+| ![Offline Knowledge Sources](docs/screenshots/zim_manager.png) | ![Console Studio, Per-Console Killswitch & FTP Deploy](docs/screenshots/consoles_deploy.png) |
 
 ---
 

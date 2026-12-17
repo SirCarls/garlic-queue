@@ -14,6 +14,7 @@ from . import config, consoles, killswitch
 from .queue import JobStore, lock_age, stale_after
 
 _STATUS_CACHE: dict[str, tuple[float, str]] = {}
+killswitch.register_memory_releaser(_STATUS_CACHE.clear)
 _STATUS_TTL_SECONDS = 20.0
 _WORKFLOW_ACTION_LOCK_TTL = 15.0
 
@@ -107,7 +108,7 @@ def list_workflows(settings: Any, *, probe_subprocesses: bool = True) -> list[Wo
         elif stop_p and stop_p.exists():
             state = "stopped"
         elif data:
-            state = str(data.get("state") or "running").lower()
+            state = str(data.get("state") or data.get("status") or "running").lower()
         else:
             state = "idle"
         entries.append(WorkflowEntry(
@@ -236,6 +237,55 @@ def start_workflow(settings: Any, workflow_id: str) -> str:
     return f"Cleared stop flag for {entry.title}."
 
 
+def rerun_workflow(settings: Any, workflow_id: str) -> str:
+    """Clear a completed workflow's done.json (or call `<script> again`) and start it fresh."""
+    killswitch.assert_active(settings, f"rerun workflow {workflow_id}")
+    _STATUS_CACHE.clear()
+    entries = {e.id: e for e in list_workflows(settings, probe_subprocesses=False)}
+    entry = entries.get(workflow_id)
+    if entry is None:
+        raise ValueError(f"Unknown workflow {workflow_id!r}")
+    if entry.status_file:
+        done_p = Path(entry.status_file).parent / "done.json"
+        try:
+            done_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if entry.script_path and Path(entry.script_path).is_file() and entry.script_path.endswith(".sh"):
+        try:
+            subprocess.run(["bash", entry.script_path, "again"], capture_output=True, text=True, timeout=10, close_fds=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return start_workflow(settings, workflow_id)
+
+
+def start_all_pending(settings: Any) -> str:
+    """Start every configured auto_job that is pending/waiting (not already running, completed, or stopped)."""
+    killswitch.assert_active(settings, "start all pending workflows")
+    from . import dashboard_tab
+    wfs = list_workflows(settings, probe_subprocesses=True)
+    started: list[str] = []
+    errors: list[str] = []
+    for e in wfs:
+        if e.kind != "custom" or not e.script_path:
+            continue
+        bkt, _, _ = dashboard_tab.classify_workflow(e.__dict__, ks_engaged=False)
+        if bkt != "pending":
+            continue
+        try:
+            start_workflow(settings, e.id)
+            started.append(e.title)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{e.id}: {exc}")
+    if started and not errors:
+        return f"Started {len(started)} pending workflow(s): {', '.join(started[:3])}" + ("..." if len(started) > 3 else "")
+    if started and errors:
+        return f"Started {len(started)}; {len(errors)} failed ({errors[0]})"
+    if errors:
+        return f"Could not start pending workflows: {errors[0]}"
+    return "No pending workflows to start."
+
+
 def stop_workflow(settings: Any, workflow_id: str) -> str:
     """Stop one workflow safely via its script or STOP file."""
     _STATUS_CACHE.clear()
@@ -253,17 +303,40 @@ def stop_workflow(settings: Any, workflow_id: str) -> str:
     return f"Stopped {entry.title}."
 
 
-def engage_killswitch_and_stop_all(settings: Any, why: str = "User triggered Dashboard Master OFF") -> dict[str, Any]:
-    """Engages Master Killswitch AND stops every discovered workflow/job."""
+def engage_killswitch_and_stop_all(
+    settings: Any,
+    why: str = "User triggered Dashboard Master OFF",
+    *,
+    async_stop_scripts: bool = False,
+) -> dict[str, Any]:
+    """Engages Master Killswitch AND stops every discovered workflow/job.
+
+    When `async_stop_scripts=True` (used by the GUI thread), persistent sentinels, active HTTP/FTP/socket
+    aborts, and initial RAM release happen immediately (<5 ms), while external `bash <script> stop`
+    subprocesses run in a daemon thread so the UI never freezes.
+    """
     _STATUS_CACHE.clear()
-    extra_stops = [e.stop_file for e in list_workflows(settings) if e.stop_file]
+    workflows = list_workflows(settings, probe_subprocesses=False)
+    extra_stops = [e.stop_file for e in workflows if e.stop_file]
     res = killswitch.engage(settings, why=why, extra_stop_files=extra_stops)
-    for e in list_workflows(settings):
-        if e.script_path and Path(e.script_path).is_file() and e.script_path.endswith(".sh"):
+    scripts = [
+        e.script_path for e in workflows
+        if e.script_path and Path(e.script_path).is_file() and e.script_path.endswith(".sh")
+    ]
+
+    def _stop_scripts() -> None:
+        for sp in scripts:
             try:
-                subprocess.run(["bash", e.script_path, "stop"], capture_output=True, text=True, timeout=8, close_fds=True)
+                subprocess.run(["bash", sp, "stop"], capture_output=True, text=True, timeout=8, close_fds=True)
             except (OSError, subprocess.SubprocessError):
                 pass
+        killswitch.release_memory()
+
+    if async_stop_scripts and scripts:
+        import threading
+        threading.Thread(target=_stop_scripts, daemon=True, name="garlic-ks-stop-scripts").start()
+    else:
+        _stop_scripts()
     return res
 
 
@@ -313,3 +386,39 @@ def queue_handoff_jobs(
         job = store.add(kind, spec, track=item_track, priority=item_prio)
         created.append(job["id"])
     return created
+
+
+class WorkflowManager:
+    """OOP facade encapsulating workflow discovery, conflict detection, lifecycle, and handoff queueing."""
+
+    def __init__(self, settings: Any) -> None:
+        self.settings = settings
+
+    def list(self, *, probe_subprocesses: bool = True) -> list[WorkflowEntry]:
+        return list_workflows(self.settings, probe_subprocesses=probe_subprocesses)
+
+    def detect_conflicts(self) -> list[str]:
+        return detect_workflow_conflicts(self.settings)
+
+    def start(self, workflow_id: str) -> str:
+        return start_workflow(self.settings, workflow_id)
+
+    def rerun(self, workflow_id: str) -> str:
+        return rerun_workflow(self.settings, workflow_id)
+
+    def stop(self, workflow_id: str) -> str:
+        return stop_workflow(self.settings, workflow_id)
+
+    def start_all_pending(self) -> str:
+        return start_all_pending(self.settings)
+
+    def engage_killswitch_and_stop_all(
+        self,
+        why: str = "User triggered Dashboard Master OFF",
+        *,
+        async_stop_scripts: bool = False,
+    ) -> dict[str, Any]:
+        return engage_killswitch_and_stop_all(self.settings, why=why, async_stop_scripts=async_stop_scripts)
+
+    def queue_jobs(self, items: list[dict[str, Any]], **kwargs: Any) -> list[str]:
+        return queue_handoff_jobs(self.settings, items, **kwargs)

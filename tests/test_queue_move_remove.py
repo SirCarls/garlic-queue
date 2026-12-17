@@ -122,6 +122,73 @@ class QueueMoveRemoveTests(unittest.TestCase):
             for j in (j_x1, j_p1, j_x2):
                 self.assertEqual(store.load(j["id"])["status"], "done")
 
+    def test_window_runner_start_clears_stop_file(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            s = Settings(data_dir=str(Path(td) / "data"))
+            store = job_queue.JobStore(s.data_path)
+            store.stop_file.parent.mkdir(parents=True, exist_ok=True)
+            store.stop_file.write_text("stop\n", encoding="utf-8")
+            self.assertTrue(store.stop_file.exists())
+
+            wr = gui.WindowRunner(lambda: s, lambda _m: None)
+            with mock.patch("garlic_queue.gui.threading.Thread") as m_thread:
+                started = wr.start()
+                self.assertTrue(started)
+                self.assertFalse(store.stop_file.exists(), "WindowRunner.start() must clear data/STOP")
+                m_thread.assert_called_once()
+
+    def test_start_all_pending_and_rerun_workflow(self) -> None:
+        import json
+        from garlic_queue import handoff_workflow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_file = root / "calls.log"
+            script = root / "wf.sh"
+            script.write_text(
+                f"#!/usr/bin/env bash\necho \"$1\" >> {str(log_file)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            wf_dir = root / "wf_state"
+            wf_dir.mkdir()
+            status_f = wf_dir / "status.json"
+            done_f = wf_dir / "done.json"
+
+            s = Settings(
+                data_dir=str(root / "data"),
+                auto_jobs=[
+                    {
+                        "id": "wf_pending",
+                        "label": "Pending WF",
+                        "script": str(script),
+                        "status_file": str(status_f),
+                    }
+                ],
+            )
+            # Pending workflow -> start_all_pending starts it
+            msg = handoff_workflow.start_all_pending(s)
+            self.assertIn("Started 1 pending workflow", msg)
+            self.assertIn("start", log_file.read_text(encoding="utf-8"))
+
+            # Mark completed via done.json -> start_all_pending skips it
+            done_f.write_text(json.dumps({"ok": True}), encoding="utf-8")
+            status_f.write_text(json.dumps({"state": "done"}), encoding="utf-8")
+            log_file.write_text("", encoding="utf-8")
+            msg2 = handoff_workflow.start_all_pending(s)
+            self.assertEqual(msg2, "No pending workflows to start.")
+            self.assertNotIn("start", log_file.read_text(encoding="utf-8"))
+
+            # rerun_workflow removes done.json, invokes `again` and `start`
+            msg3 = handoff_workflow.rerun_workflow(s, "wf_pending")
+            self.assertIn("Started Pending WF", msg3)
+            self.assertFalse(done_f.exists())
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("again", calls)
+            self.assertIn("start", calls)
+
 
 if __name__ == "__main__":
     unittest.main()

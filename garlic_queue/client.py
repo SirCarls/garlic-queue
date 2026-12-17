@@ -9,6 +9,7 @@ Standard library only. Supports:
 from __future__ import annotations
 
 import http.client
+import http.client
 import ipaddress
 import json
 import logging
@@ -137,13 +138,59 @@ def mask_secret(text, secret):
     return text.replace(secret, "[key hidden]")
 
 
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that registers its live socket with killswitch before sending/waiting for headers."""
+
+    def connect(self):
+        if killswitch.is_engaged(None):
+            raise KillswitchError(f"Master Killswitch is ON ({killswitch.reason(None) or 'blocked'}).")
+        super().connect()
+        self._ks_token = killswitch.register_transfer(self, label=f"http://{self.host}:{self.port}", kind="http")
+
+    def close(self):
+        tok = getattr(self, "_ks_token", None)
+        if tok is not None:
+            self._ks_token = None
+            killswitch.unregister_transfer(tok)
+        super().close()
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that registers its live socket with killswitch before sending/waiting for headers."""
+
+    def connect(self):
+        if killswitch.is_engaged(None):
+            raise KillswitchError(f"Master Killswitch is ON ({killswitch.reason(None) or 'blocked'}).")
+        super().connect()
+        self._ks_token = killswitch.register_transfer(self, label=f"https://{self.host}:{self.port}", kind="https")
+
+    def close(self):
+        tok = getattr(self, "_ks_token", None)
+        if tok is not None:
+            self._ks_token = None
+            killswitch.unregister_transfer(tok)
+        super().close()
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TrackedHTTPConnection, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TrackedHTTPSConnection, req, context=self._context, check_hostname=self._check_hostname)
+
+
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirects)
-_LAN_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects)
+_OPENER = urllib.request.build_opener(_TrackedHTTPHandler, _TrackedHTTPSHandler, _NoRedirects)
+_LAN_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _TrackedHTTPHandler, _TrackedHTTPSHandler, _NoRedirects
+)
 
 
 def is_glk1_url(url: str) -> bool:
@@ -179,10 +226,40 @@ def _is_private_or_loopback_url(url: str) -> bool:
         return False
 
 
+class _TrackedHTTPResponse:
+    """Thin proxy around a urllib response that registers with killswitch for instant abort on engage."""
+
+    def __init__(self, resp, url: str):
+        self._resp = resp
+        self._token = killswitch.register_transfer(resp, label=url, kind="http")
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+    def __enter__(self):
+        self._resp.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return self._resp.__exit__(exc_type, exc, tb)
+        finally:
+            killswitch.unregister_transfer(self._token)
+
+    def close(self):
+        try:
+            self._resp.close()
+        finally:
+            killswitch.unregister_transfer(self._token)
+
+
 def _default_open(req, timeout=10):
+    if killswitch.is_engaged(None):
+        raise KillswitchError(f"Master Killswitch is ON ({killswitch.reason(None) or 'blocked'}).")
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     opener = _LAN_OPENER if _is_private_or_loopback_url(url) else _OPENER
-    return opener.open(req, timeout=timeout)
+    resp = opener.open(req, timeout=timeout)
+    return _TrackedHTTPResponse(resp, url)
 
 
 def _error_detail(body):
@@ -338,12 +415,18 @@ class Client:
     ):
         tries = 0
         while True:
+            if killswitch.is_engaged(self.s):
+                why = killswitch.reason(self.s) or "Master Killswitch is ON"
+                raise KillswitchError(f"Master Killswitch is ON — aborted {self.where} ({why}).")
             try:
                 answer, seconds = self.chat_once(
                     messages, max_tokens, temperature, reasoning_effort, enable_thinking
                 )
                 break
             except ServerUnavailable as e:
+                if killswitch.is_engaged(self.s):
+                    why = killswitch.reason(self.s) or "Master Killswitch is ON"
+                    raise KillswitchError(f"Master Killswitch is ON — aborted {self.where} ({why}).") from None
                 if not e.retryable or tries >= max(0, int(getattr(self.s, "retries", 0) or 0)):
                     log.warning(
                         f"request to {self.where} failed after {time.monotonic() - started:.1f} s "

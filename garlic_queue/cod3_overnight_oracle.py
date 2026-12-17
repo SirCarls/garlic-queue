@@ -345,8 +345,17 @@ class Cod3OvernightRunner:
         m = (mode or "x360").strip().lower()
         if m not in ("offline", "ps3", "x360", "both", "compare"):
             raise ValueError(f"Unsupported mode {mode!r}; use offline, ps3, x360, both, or compare.")
-        if self.settings is not None:
-            killswitch.assert_active(self.settings, f"CoD3 overnight oracle ({m})")
+        def _assert_ks(action: str) -> None:
+            if self.settings is None:
+                return
+            killswitch.assert_active(self.settings, action)
+            if m in ("ps3", "x360"):
+                killswitch.assert_console_active(self.settings, m, action)
+            elif m in ("both", "compare"):
+                for _cid in ("ps3", "x360"):
+                    killswitch.assert_console_active(self.settings, _cid, action)
+
+        _assert_ks(f"CoD3 overnight oracle ({m})")
 
         resumed = False
         if resume_dir and Path(resume_dir).is_dir():
@@ -423,8 +432,7 @@ class Cod3OvernightRunner:
             if stop_file.exists():
                 stats["stopped_by"] = "STOP_file"
                 break
-            if self.settings is not None:
-                killswitch.assert_active(self.settings, f"CoD3 overnight oracle cycle {cycle}")
+            _assert_ks(f"CoD3 overnight oracle cycle {cycle}")
             if loops > 0 and cycle >= loops:
                 stats["stopped_by"] = "loops_complete"
                 break
@@ -440,6 +448,7 @@ class Cod3OvernightRunner:
                 for tc in cases:
                     if stop_file.exists():
                         break
+                    _assert_ks(f"CoD3 overnight oracle cycle {cycle} case {tc.case_id}")
                     if m == "offline":
                         rec = {"cycle": cycle, "case_id": tc.case_id, "op": tc.op, "status": "OFFLINE_OK"}
                         jf.write(json.dumps(rec) + "\n")

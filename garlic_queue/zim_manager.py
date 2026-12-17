@@ -393,29 +393,33 @@ def download_zim(
     hasher = hashlib.sha256()
     written = 0
 
+    from . import killswitch
+    killswitch.assert_active(None, f"ZIM download {filename}")
     try:
         with op.open(req, timeout=timeout) as resp:
-            cl = resp.headers.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else None
-            if total:
-                free_bytes = shutil.disk_usage(dest_root).free
-                if free_bytes < int(total * 1.1) + 128 * 1024 * 1024:
-                    raise OSError(
-                        f"Not enough free space in {dest_root} ({free_bytes // (1024*1024)} MB free, "
-                        f"need ~{int(total * 1.1) // (1024*1024)} MB with safety margin)."
-                    )
-            with open(part_path, "wb") as out:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("ZIM download cancelled by user.")
-                    chunk = resp.read(262144)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    hasher.update(chunk)
-                    written += len(chunk)
-                    if on_progress:
-                        on_progress(written, total)
+            with killswitch.track_transfer(resp, label=f"zim:{filename}", kind="http"):
+                cl = resp.headers.get("Content-Length")
+                total = int(cl) if cl and cl.isdigit() else None
+                if total:
+                    free_bytes = shutil.disk_usage(dest_root).free
+                    if free_bytes < int(total * 1.1) + 128 * 1024 * 1024:
+                        raise OSError(
+                            f"Not enough free space in {dest_root} ({free_bytes // (1024*1024)} MB free, "
+                            f"need ~{int(total * 1.1) // (1024*1024)} MB with safety margin)."
+                        )
+                with open(part_path, "wb") as out:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("ZIM download cancelled by user.")
+                        killswitch.assert_active(None, f"ZIM download {filename}")
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                        if on_progress:
+                            on_progress(written, total)
         if expected_sha256:
             got = hasher.hexdigest().lower()
             exp = expected_sha256.strip().lower()
@@ -430,3 +434,39 @@ def download_zim(
         except OSError:
             pass
         raise
+
+
+class ZimManager:
+    """OOP manager for offline `.zim` discovery, Kiwix update checks, and killswitch-guarded downloads."""
+
+    def __init__(self, settings: Any = None, *, opener: Any = None) -> None:
+        self.settings = settings
+        self.opener = opener
+
+    def discover(self, *, include_gvfs: bool = True) -> list[ZimEntry]:
+        return discover_zims(self.settings, include_gvfs=include_gvfs)
+
+    def check_updates(self, corpus: str, *, timeout: float = 12.0) -> list[dict[str, Any]]:
+        return list_kiwix_updates(corpus, opener=self.opener, timeout=timeout)
+
+    def download(
+        self,
+        url: str,
+        dest_dir: str | Path,
+        *,
+        expected_sha256: str = "",
+        overwrite: bool = False,
+        on_progress: Any = None,
+        cancel_event: Any = None,
+        timeout: float = 30.0,
+    ) -> Path:
+        return download_zim(
+            url,
+            dest_dir,
+            expected_sha256=expected_sha256,
+            overwrite=overwrite,
+            opener=self.opener,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )

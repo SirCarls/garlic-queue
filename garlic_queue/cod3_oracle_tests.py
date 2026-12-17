@@ -866,6 +866,11 @@ class Cod3OracleSuiteRunner:
             raise ValueError(f"Unsupported pack {pack!r}; choose from {', '.join(PACK_LABELS)}.")
         if self.settings is not None:
             killswitch.assert_active(self.settings, f"CoD3 oracle test ({m})")
+            if m in ("ps3", "x360"):
+                killswitch.assert_console_active(self.settings, m, f"CoD3 oracle test ({m})")
+            elif m == "compare":
+                for _cid in ("ps3", "x360"):
+                    killswitch.assert_console_active(self.settings, _cid, f"CoD3 oracle test ({m})")
 
         def _say(msg: str) -> None:
             if log_fn:

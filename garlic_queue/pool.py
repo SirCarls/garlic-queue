@@ -147,6 +147,9 @@ class Member:
             pass
 
     def is_on(self, opener=None) -> bool:
+        from . import killswitch
+        if killswitch.is_engaged(self.s):
+            return False
         root = self.s.server_root.rstrip("/")
         if is_glk1_url(root):
             on, when = self._remembered()
@@ -179,6 +182,9 @@ class Member:
         return on
 
     def thermal(self, opener=None):
+        from . import killswitch
+        if killswitch.is_engaged(self.s):
+            return None
         if not self.s.thermal_path:
             return None
         try:

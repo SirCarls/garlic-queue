@@ -426,6 +426,93 @@ class ConsoleStudioState:
         }
 
 
+class ConsoleStudioController:
+    """OOP headless controller for Consoles Studio (settings mtime-reload, multi-unit management, killswitch & deploy)."""
+
+    def __init__(self, base_settings: Callable[[], Any], settings_file: str | Path) -> None:
+        self._base_settings = base_settings
+        self.settings_file = Path(settings_file)
+        self._cfg_mtime: int | None = None
+        self._cfg_consoles: dict[str, Any] | None = None
+
+    def current_settings(self, *, oracle_dir: str = "") -> Any:
+        s = replace(self._base_settings(), oracle_dir=oracle_dir)
+        s.base_dir = str(self.settings_file.parent)
+        try:
+            if self.settings_file.is_file():
+                mt = self.settings_file.stat().st_mtime_ns
+                if mt != self._cfg_mtime:
+                    fresh = config.load(str(self.settings_file), environ={})
+                    self._cfg_mtime = mt
+                    self._cfg_consoles = dict(getattr(fresh, "consoles", None) or {})
+                if self._cfg_consoles:
+                    merged = dict(getattr(s, "consoles", None) or {})
+                    merged.update(self._cfg_consoles)
+                    s = replace(s, consoles=merged)
+        except Exception:  # noqa: BLE001
+            pass
+        return s
+
+    def fleet(self, *, oracle_dir: str = "") -> consoles.ConsoleFleet:
+        return consoles.ConsoleFleet(self.current_settings(oracle_dir=oracle_dir))
+
+    def add_unit(self, family: str, lan_ip: str, *, port: int = 8080, oracle_dir: str = "") -> tuple[str, str]:
+        fam = str(family or "").strip().lower()
+        clean_ip = console_deploy.validate_lan_host(lan_ip.strip(), fam)
+        existing = {u.id for u in self.fleet(oracle_dir=oracle_dir).units()}
+        idx = 2
+        while f"{fam}_{idx}" in existing:
+            idx += 1
+        new_id = f"{fam}_{idx}"
+        new_url = f"http://{clean_ip}:{int(port)}"
+        block = (
+            f"\n[consoles.{new_id}]\n"
+            f'type = "{fam}"\n'
+            f'label = "{fam.upper()} (#{idx})"\n'
+            f'url = "{new_url}"\n'
+            f"enabled = true\n"
+        )
+        with self.settings_file.open("a", encoding="utf-8") as fh:
+            fh.write(block)
+        self._cfg_mtime = None
+        return new_id, new_url
+
+    def toggle_unit_killswitch(self, unit_id: str, *, oracle_dir: str = "") -> tuple[bool, dict[str, Any]]:
+        from . import killswitch
+        cur = str(unit_id or "ps3").strip().lower()
+        s_now = self.current_settings(oracle_dir=oracle_dir)
+        st_before = killswitch.console_status(s_now, cur)
+        turning_on = not bool(st_before.get("individual"))
+        res = killswitch.toggle_console(
+            s_now,
+            cur,
+            enabled=turning_on,
+            why=f"Consoles tab per-console toggle ({cur.upper()})",
+        )
+        return turning_on, res
+
+    def deploy_fleet(
+        self,
+        family: str,
+        local_path: str | Path,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+        ftp_profile: str = "",
+        dry_run: bool = False,
+        trigger_ps3_install: bool = False,
+        oracle_dir: str = "",
+    ) -> dict[str, Any]:
+        s_now = self.current_settings(oracle_dir=oracle_dir)
+        return console_deploy.FleetDeployer(
+            s_now,
+            family,
+            username=username,
+            password=password,
+            ftp_profile=ftp_profile,
+        ).deploy(local_path, dry_run=dry_run, trigger_ps3_install=trigger_ps3_install)
+
+
 def build(
     parent,
     base_settings,
@@ -510,8 +597,53 @@ def build(
     workspace.columnconfigure(0, weight=1)
     right_panes.add(top_scroll, weight=3)
 
+    hdr_row = ttk.Frame(workspace)
+    hdr_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+    hdr_row.columnconfigure(0, weight=1)
     hdr_var = tk.StringVar(master=outer, value=get_page_spec(init_cid).header)
-    ttk.Label(workspace, textvariable=hdr_var, style="Title.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+    ttk.Label(hdr_row, textvariable=hdr_var, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+    console_ks_btn = tk.Button(
+        hdr_row,
+        text="■ Console Killswitch: OFF",
+        background="#b91c1c",
+        foreground="#ffffff",
+        activebackground="#dc2626",
+        activeforeground="#ffffff",
+        font=("TkDefaultFont", 9, "bold"),
+        padx=10,
+        pady=3,
+        relief="flat",
+        cursor="hand2",
+    )
+    console_ks_btn.grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+    # Multi-unit Fleet Card (pretty bordered control strip for 1+ units of the same console family)
+    unit_card = tk.Frame(workspace, background=colors["panel"], highlightthickness=1, highlightbackground=colors["border"])
+    unit_card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+    unit_bar = ttk.Frame(unit_card, padding=(10, 6))
+    unit_bar.pack(fill="x")
+    ttk.Label(unit_bar, text="Target Unit:", style="Heading.TLabel").pack(side="left")
+    active_unit_id = tk.StringVar(master=outer, value=init_cid)
+    unit_choice_var = tk.StringVar(master=outer, value=init_cid)
+    unit_box = ttk.Combobox(unit_bar, textvariable=unit_choice_var, state="readonly", width=34)
+    unit_box.pack(side="left", padx=(6, 8))
+    unit_pill_lbl = tk.Label(
+        unit_bar,
+        text="● [READY]",
+        background=colors["bg"],
+        foreground=colors["muted"],
+        font=("TkFixedFont", 9, "bold"),
+        padx=8,
+        pady=2,
+    )
+    unit_pill_lbl.pack(side="left", padx=(0, 8))
+    unit_info_var = tk.StringVar(master=outer, value="1 unit")
+    ttk.Label(unit_bar, textvariable=unit_info_var, style="Muted.TLabel").pack(side="left", padx=(0, 8))
+    add_unit_btn = ttk.Button(unit_bar, text="+ Add Another Unit...")
+    add_unit_btn.pack(side="right")
+    fleet_deploy_btn = ttk.Button(unit_bar, text="Deploy to All Units...")
+    fleet_deploy_btn.pack(side="right", padx=(0, 6))
+    unit_choice_map: dict[str, str] = {}
 
     default_pack_label = next(iter(gpu_mem_oracle_tests.PACK_LABELS.values()))
     default_cod3_label = next(iter(cod3_oracle_tests.PACK_LABELS.values()))
@@ -567,10 +699,10 @@ def build(
     ):
         fields[fname] = tk.StringVar(master=outer, value=default)
 
+    studio_ctrl = ConsoleStudioController(base_settings, settings_file)
+
     def current_settings():
-        s = replace(base_settings(), oracle_dir=folder_var.get().strip())
-        s.base_dir = str(Path(settings_file).parent)
-        return s
+        return studio_ctrl.current_settings(oracle_dir=folder_var.get().strip())
 
     def cfg_dict() -> dict[str, str]:
         data = {k: v.get().strip() for k, v in fields.items()}
@@ -625,7 +757,7 @@ def build(
         threading.Thread(target=_worker, daemon=True, name="garlic-console-worker").start()
 
     deck_holder = ttk.Frame(workspace)
-    deck_holder.grid(row=1, column=0, sticky="ew")
+    deck_holder.grid(row=2, column=0, sticky="ew")
     deck_holder.columnconfigure(0, weight=1)
 
     def make_card(parent_w, title: str) -> ttk.Frame:
@@ -963,12 +1095,212 @@ def build(
         build_panel_tab=build_panel_tab,
         ps3_one_click=_ps3_one_click,
         x360_one_click=_x360_one_click,
+        active_unit_id=lambda: active_unit_id.get().strip().lower(),
     )
+
+    last_ks_btn_sig: list[Any] = [None]
+
+    def _refresh_console_ks_btn(cid: str | None = None, *, force: bool = False) -> None:
+        from . import killswitch
+        cur = str(cid or active_unit_id.get() or active_cid.get() or "ps3").strip().lower()
+        try:
+            st = killswitch.console_status(current_settings(), cur)
+        except Exception:  # noqa: BLE001
+            st = {"engaged": False, "individual": False, "global_engaged": False}
+        cached_st = (last_statuses.get(cur) or {}).get("state") or "checking"
+        sig = (cur, bool(st.get("individual")), bool(st.get("global_engaged")), cached_st)
+        if not force and sig == last_ks_btn_sig[0]:
+            return
+        last_ks_btn_sig[0] = sig
+        if st.get("individual"):
+            console_ks_btn.configure(
+                text=f"▶ {cur.upper()} Killswitch: ON (Resume)",
+                background="#15803d",
+                activebackground="#16a34a",
+            )
+            unit_pill_lbl.configure(text="■ [KILL] Halted", foreground="#ef4444")
+            unit_card.configure(highlightbackground="#ef4444")
+        elif st.get("global_engaged"):
+            console_ks_btn.configure(
+                text=f"■ {cur.upper()} (Global Killswitch ON)",
+                background="#7f1d1d",
+                activebackground="#991b1b",
+            )
+            unit_pill_lbl.configure(text="■ [GLOBAL KILL]", foreground="#ef4444")
+            unit_card.configure(highlightbackground="#ef4444")
+        else:
+            console_ks_btn.configure(
+                text=f"■ {cur.upper()} Killswitch: OFF",
+                background="#b91c1c",
+                activebackground="#dc2626",
+            )
+            cached_st = (last_statuses.get(cur) or {}).get("state") or "checking"
+            if cached_st in ("online", "busy"):
+                unit_pill_lbl.configure(text="● [ON] Online", foreground="#22c55e")
+                unit_card.configure(highlightbackground="#22c55e")
+            elif cached_st in ("offline", "app-closed"):
+                unit_pill_lbl.configure(text="✕ [OFF] Offline", foreground="#f59e0b")
+                unit_card.configure(highlightbackground=colors["border"])
+            else:
+                unit_pill_lbl.configure(text="● [ARMED]", foreground=colors["muted"])
+                unit_card.configure(highlightbackground=colors["border"])
+
+    def _toggle_active_console_ks() -> None:
+        cur = str(active_unit_id.get() or active_cid.get() or "ps3").strip().lower()
+        try:
+            turning_on, res = studio_ctrl.toggle_unit_killswitch(cur, oracle_dir=folder_var.get().strip())
+            if turning_on:
+                ab = int(res.get("aborted_transfers") or 0)
+                push_line(
+                    f"[WARN] {cur.upper()} Killswitch ON (persistent) — aborted {ab} transfer(s), RAM released."
+                )
+            else:
+                push_line(f"[OK] {cur.upper()} Killswitch OFF — console resumed.")
+        except Exception as exc:  # noqa: BLE001
+            push_line(f"[FAIL] Could not toggle {cur.upper()} killswitch: {exc}")
+        _refresh_console_ks_btn(cur, force=True)
+        wake.set()
+
+    console_ks_btn.configure(command=_toggle_active_console_ks)
+
+    _FAMILY_IP_FIELD = {"ps3": "ps3_ip", "x360": "x360_ip", "ps4": "ps4_ip", "ps2": "ps2_ip", "xbox": "og_xbox_ip"}
+    _FAMILY_PORT_FIELD = {"ps3": "port", "x360": "x360_port"}
+
+    def _populate_unit_selector(family: str) -> None:
+        s_now = current_settings()
+        fl = consoles.ConsoleFleet(s_now)
+        units = fl.by_family(family)
+        unit_choice_map.clear()
+        labels: list[str] = []
+        if not units:
+            lbl = f"{family} (default)"
+            unit_choice_map[lbl] = family
+            labels.append(lbl)
+        else:
+            for u in units:
+                ep = f"{u.host}:{u.port}" if u.host else "no IP yet"
+                lbl = f"{u.id} — {u.label} ({ep})"
+                unit_choice_map[lbl] = u.id
+                labels.append(lbl)
+        unit_box.configure(values=labels)
+        cur_uid = active_unit_id.get().strip().lower()
+        picked_lbl = next((l for l, uid in unit_choice_map.items() if uid == cur_uid), labels[0])
+        unit_choice_var.set(picked_lbl)
+        active_unit_id.set(unit_choice_map[picked_lbl])
+        unit_info_var.set(f"{len(labels)} unit(s) in {family.upper()} fleet")
+        fleet_deploy_btn.configure(text=f"Deploy to All {family.upper()}s ({len(labels)})...")
+        fleet_deploy_btn.state(["!disabled"] if len(labels) >= 2 else ["disabled"])
+
+    def _on_fleet_deploy() -> None:
+        from . import killswitch
+        fam = active_cid.get().strip().lower()
+        s_now = current_settings()
+        if killswitch.is_engaged(s_now):
+            messagebox.showwarning("Killswitch ON", "Global Master Killswitch is ON — resume it before fleet deploy.", parent=outer)
+            return
+        picked = filedialog.askopenfilename(
+            title=f"Pick artifact to deploy to all armed {fam.upper()} units",
+            filetypes=[("Console Homebrew / Oracle", "*.pkg *.xex *.elf *.elf32 *.xbe *.nro *.wuhb *.bin"), ("All files", "*.*")],
+            parent=outer,
+        )
+        if not picked:
+            return
+        fl = consoles.ConsoleFleet(s_now)
+        units = fl.by_family(fam, enabled_only=True)
+        armed = [u.id for u in units if u.host and not killswitch.is_console_engaged(s_now, u.id)]
+        halted = [u.id for u in units if killswitch.is_console_engaged(s_now, u.id)]
+        if not armed:
+            messagebox.showwarning("No Armed Units", f"No armed {fam.upper()} units with a LAN IP to deploy to (halted: {', '.join(halted) or 'none'}).", parent=outer)
+            return
+        note = f"Deploy {Path(picked).name} to {len(armed)} armed {fam.upper()} unit(s): {', '.join(armed)}?"
+        if halted:
+            note += f"\n(Halted units skipped automatically: {', '.join(halted)})"
+        if not messagebox.askyesno(f"Deploy to All {fam.upper()} Units", note, parent=outer):
+            return
+        ftp_prof = fields["x360_ftp_profile"].get().strip() if fam == "x360" else ""
+        ftp_user = fields["x360_ftp_user"].get().strip() if fam == "x360" else (fields["ftp_user"].get().strip() if fam == "ps3" else "")
+        ftp_pass = fields["x360_ftp_pass"].get() if fam == "x360" else (fields["ftp_pass"].get() if fam == "ps3" else "")
+
+        def _work() -> None:
+            res = studio_ctrl.deploy_fleet(
+                fam,
+                picked,
+                username=ftp_user or None,
+                password=ftp_pass or None,
+                ftp_profile=ftp_prof,
+                dry_run=False,
+                trigger_ps3_install=(fam == "ps3" and picked.lower().endswith(".pkg")),
+                oracle_dir=folder_var.get().strip(),
+            )
+            push_line(f"[OK] Fleet deploy ({fam.upper()}): {res['deployed']}/{res['total']} deployed, {res['skipped']} skipped.")
+            for uid, r in res["results"].items():
+                if r.get("ok"):
+                    push_line(f"  [OK] {uid}: {r.get('message', 'deployed')}")
+                elif r.get("skipped"):
+                    push_line(f"  [WARN] {uid}: skipped ({r.get('reason')})")
+                else:
+                    push_line(f"  [FAIL] {uid}: {r.get('error')}")
+
+        run_bg(f"Fleet Deploy ({fam.upper()})", _work)
+
+    fleet_deploy_btn.configure(command=_on_fleet_deploy)
+
+    def _on_unit_selected(_event: Any = None) -> None:
+        uid = unit_choice_map.get(unit_choice_var.get(), active_cid.get())
+        active_unit_id.set(uid)
+        s_now = current_settings()
+        u = consoles.ConsoleFleet(s_now).get(uid)
+        fam = active_cid.get().strip().lower()
+        if u is not None:
+            ip_key = _FAMILY_IP_FIELD.get(fam)
+            if ip_key and ip_key in fields and u.host:
+                fields[ip_key].set(u.host)
+            port_key = _FAMILY_PORT_FIELD.get(fam)
+            if port_key and port_key in fields and u.port:
+                fields[port_key].set(str(u.port))
+            push_line(f"[OK] Switched target unit to {u.id} ({u.label} @ {u.url or 'unset'}).")
+        _refresh_console_ks_btn(uid, force=True)
+        wake.set()
+
+    def _on_add_another_unit() -> None:
+        from tkinter import simpledialog
+        fam = active_cid.get().strip().lower()
+        s_now = current_settings()
+        existing = {u.id for u in consoles.ConsoleFleet(s_now).units()}
+        idx = 2
+        while f"{fam}_{idx}" in existing:
+            idx += 1
+        new_id = f"{fam}_{idx}"
+        ip_in = simpledialog.askstring(
+            f"Add Another {fam.upper()} Unit",
+            f"Enter LAN IPv4 for {new_id} (e.g. 192.168.1.51):",
+            parent=outer,
+        )
+        if not ip_in or not ip_in.strip():
+            return
+        try:
+            new_id, new_url = studio_ctrl.add_unit(fam, ip_in.strip(), oracle_dir=folder_var.get().strip())
+            push_line(f"[OK] Added {new_id} ({new_url}) to {Path(settings_file).name}.")
+        except ValueError as exc:
+            messagebox.showerror("Invalid LAN IP", str(exc), parent=outer)
+            return
+        except OSError as exc:
+            push_line(f"[FAIL] Could not save {fam} unit: {exc}")
+            return
+        active_unit_id.set(new_id)
+        _populate_unit_selector(fam)
+        _on_unit_selected()
+
+    unit_box.bind("<<ComboboxSelected>>", _on_unit_selected)
+    add_unit_btn.configure(command=_on_add_another_unit)
 
     def render_console_page(cid: str) -> None:
         spec = studio.select_console(cid)
         active_cid.set(spec.cid)
+        active_unit_id.set(spec.cid)
         hdr_var.set(spec.header)
+        _populate_unit_selector(spec.cid)
+        _refresh_console_ks_btn(active_unit_id.get(), force=True)
         for k, btn in sidebar_btns.items():
             btn.configure(
                 background=colors["accent"] if k == spec.cid else colors["panel"],
@@ -1079,14 +1411,38 @@ def build(
         log.configure(state="disabled")
 
     def status_loop() -> None:
+        from . import killswitch
+        first_pass = True
+        was_killed = False
         while not stop_event.is_set():
             snap = state["snapshot"]
-            if snap is not None and state["active_tab_visible"]:
+            if snap is not None:
                 s_now, watch = snap
-                for which in ("ps3", "x360"):
+                if killswitch.is_engaged(s_now):
+                    if not was_killed or first_pass:
+                        was_killed = True
+                        first_pass = False
+                        for which in ("ps3", "x360"):
+                            try:
+                                statuses.put_nowait((which, {"state": "kill"}))
+                            except queue.Full:
+                                pass
+                    wake.wait(10.0)
+                    wake.clear()
+                    continue
+                was_killed = False
+            if snap is not None and (first_pass or state["active_tab_visible"]):
+                first_pass = False
+                s_now, watch = snap
+                probe_ids = list(dict.fromkeys(
+                    ["ps3", "x360", *[u.id for u in consoles.ConsoleFleet(s_now).units(enabled_only=True) if u.url]]
+                ))
+                for which in probe_ids:
                     if stop_event.is_set():
                         break
-                    if not watch.get(which):
+                    if killswitch.is_console_engaged(s_now, which):
+                        st = {"state": "kill"}
+                    elif which in watch and not watch.get(which):
                         st = {"state": "unused"}
                     else:
                         try:
@@ -1117,6 +1473,8 @@ def build(
                 return
             state["active_tab_visible"] = bool(outer.winfo_ismapped())
             state["snapshot"] = (current_settings(), {"ps3": use_ps3.get(), "x360": use_360.get()})
+            if state["active_tab_visible"]:
+                _refresh_console_ks_btn()
         except Exception:  # noqa: BLE001
             return
         while True:

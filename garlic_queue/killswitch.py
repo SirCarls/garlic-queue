@@ -7,11 +7,16 @@ Standard-library only (Python 3.11+). Drop-in replacement for both:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import functools
+import gc
 import json
 import os
+import re
 import secrets
 import signal
+import socket
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -301,6 +306,230 @@ class ShutdownHookRegistry:
             self._tripped = False
 
 
+def _abort_handle(handle: Any) -> None:
+    """Best-effort immediate teardown of an active HTTP response, FTP client, socket, subprocess, or callable."""
+    if handle is None:
+        return
+    try:
+        # 1. subprocess.Popen-like process
+        if hasattr(handle, "terminate") and hasattr(handle, "poll"):
+            if handle.poll() is None:
+                try:
+                    handle.terminate()
+                except OSError:
+                    pass
+                try:
+                    handle.wait(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    try:
+                        handle.kill()
+                    except OSError:
+                        pass
+            return
+        # 2. ftplib.FTP-like client: shut down underlying socket first so a blocked STOR/connect breaks immediately
+        sock = getattr(handle, "sock", None)
+        if sock is not None and hasattr(sock, "close"):
+            try:
+                if hasattr(sock, "shutdown"):
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        # 3. urllib / http.client response: close raw socket if accessible
+        fp = getattr(handle, "fp", None)
+        raw = getattr(fp, "raw", None) if fp is not None else None
+        raw_sock = getattr(raw, "_sock", None) if raw is not None else None
+        if raw_sock is not None and hasattr(raw_sock, "close"):
+            try:
+                if hasattr(raw_sock, "shutdown"):
+                    raw_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+        # 4. Plain socket
+        if isinstance(handle, socket.socket):
+            try:
+                handle.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+            return
+        # 5. Generic close / abort / cancel methods
+        for meth in ("close", "abort", "cancel"):
+            fn = getattr(handle, meth, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+        # 6. Plain callable
+        if callable(handle):
+            handle()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class ActiveTransferRegistry:
+    """Process-wide thread-safe tracker for active HTTP, FTP, socket, and subprocess handles."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._active: dict[int, tuple[Any, str, str, str]] = {}
+
+    def register(self, handle: Any, *, label: str = "", kind: str = "io", console_id: str = "") -> int:
+        token = id(handle)
+        cid = str(console_id or "").strip().lower()
+        with self._lock:
+            self._active[token] = (handle, str(label or ""), str(kind or "io"), cid)
+        return token
+
+    def unregister(self, handle_or_token: Any) -> None:
+        token = handle_or_token if isinstance(handle_or_token, int) else id(handle_or_token)
+        with self._lock:
+            self._active.pop(token, None)
+
+    def count(self, console_id: str = "") -> int:
+        cid = str(console_id or "").strip().lower()
+        with self._lock:
+            if not cid:
+                return len(self._active)
+            return sum(1 for _h, _l, _k, c in self._active.values() if c == cid)
+
+    def abort_console(self, console_id: str) -> int:
+        cid = str(console_id or "").strip().lower()
+        if not cid:
+            return 0
+        matched: list[Any] = []
+        with self._lock:
+            for tok, (handle, _label, _kind, c) in list(self._active.items()):
+                if c == cid:
+                    matched.append(handle)
+                    self._active.pop(tok, None)
+        for handle in matched:
+            _abort_handle(handle)
+        return len(matched)
+
+    def abort_all(self) -> int:
+        with self._lock:
+            items = list(self._active.values())
+            self._active.clear()
+        aborted = 0
+        for handle, _label, _kind, _cid in items:
+            _abort_handle(handle)
+            aborted += 1
+        return aborted
+
+
+_TRANSFERS = ActiveTransferRegistry()
+_MEM_LOCK = threading.RLock()
+_MEM_RELEASERS: list[Callable[[], None]] = []
+
+
+def register_transfer(handle: Any, *, label: str = "", kind: str = "io", console_id: str = "") -> int:
+    """Register an active HTTP, FTP, socket, or subprocess handle so Killswitch can abort it immediately."""
+    return _TRANSFERS.register(handle, label=label, kind=kind, console_id=console_id)
+
+
+def unregister_transfer(handle_or_token: Any) -> None:
+    """Unregister a completed transfer handle."""
+    _TRANSFERS.unregister(handle_or_token)
+
+
+def active_transfer_count(console_id: str = "") -> int:
+    """Return number of currently tracked active transfers (optionally filtered to one console)."""
+    return _TRANSFERS.count(console_id=console_id)
+
+
+def abort_console_transfers(console_id: str) -> int:
+    """Immediately close/terminate all tracked HTTP, FTP, socket, and subprocess transfers for one console."""
+    return _TRANSFERS.abort_console(console_id)
+
+
+def abort_all_transfers() -> int:
+    """Immediately close/terminate all tracked HTTP, FTP, socket, and subprocess transfers."""
+    return _TRANSFERS.abort_all()
+
+
+@contextmanager
+def track_transfer(
+    handle: Any,
+    *,
+    label: str = "",
+    kind: str = "io",
+    settings: Any = None,
+    console_id: str = "",
+) -> Iterator[Any]:
+    """Track an active transfer handle for the duration of a block, failing closed if Killswitch is already ON."""
+    if console_id:
+        assert_console_active(settings, console_id, label or f"{kind} transfer")
+    elif settings is not None:
+        assert_active(settings, label or f"{kind} transfer")
+    elif is_engaged(None):
+        assert_active(None, label or f"{kind} transfer")
+    token = register_transfer(handle, label=label, kind=kind, console_id=console_id)
+    try:
+        yield handle
+    finally:
+        unregister_transfer(token)
+
+
+def register_memory_releaser(fn: Callable[[], None]) -> None:
+    """Register a cache/buffer cleanup callback invoked when Killswitch engages."""
+    with _MEM_LOCK:
+        if fn not in _MEM_RELEASERS:
+            _MEM_RELEASERS.append(fn)
+
+
+def release_memory() -> dict[str, Any]:
+    """Clear registered in-memory caches, run full GC, and return freed heap pages to the OS."""
+    with _MEM_LOCK:
+        callbacks = list(_MEM_RELEASERS)
+    released = 0
+    for fn in callbacks:
+        try:
+            fn()
+            released += 1
+        except Exception:  # noqa: BLE001
+            pass
+    collected = 0
+    for gen in (0, 1, 2):
+        try:
+            collected += gc.collect(gen)
+        except Exception:  # noqa: BLE001
+            pass
+    trimmed = False
+    if os.name == "posix":
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            libc.malloc_trim.restype = ctypes.c_int
+            trimmed = bool(libc.malloc_trim(0))
+        except Exception:  # noqa: BLE001
+            trimmed = False
+    elif os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            proc = k32.GetCurrentProcess()
+            trimmed = bool(k32.SetProcessWorkingSetSize(proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1)))
+        except Exception:  # noqa: BLE001
+            trimmed = False
+    return {
+        "released_caches": released,
+        "gc_collected": collected,
+        "malloc_trimmed": trimmed,
+    }
+
+
 class MasterKillSwitch:
     """Coordinates an atomic, thread-safe, cross-process Master OFF switch."""
 
@@ -504,9 +733,16 @@ class MasterKillSwitch:
                         "extra", Path(extra), ignore_io_errors=True, static_content="stop\n"
                     ).engage(serialized, clean_reason)
 
+        aborted_transfers = abort_all_transfers()
         hook_errors = self._hooks.fire_once()
+        mem_info = release_memory()
         st = self.status(hook_errors=hook_errors).to_dict()
-        st.update({"status": "OFF", "active_off": True})
+        st.update({
+            "status": "OFF",
+            "active_off": True,
+            "aborted_transfers": aborted_transfers,
+            "memory_released": mem_info,
+        })
         return st
 
     def reset(
@@ -620,8 +856,240 @@ def clear(
     return MasterKillSwitch.from_settings(settings).reset(extra_stop_files=extra_stop_files)
 
 
+def toggle(
+    settings: Any = None,
+    *,
+    enabled: bool,
+    why: str = "Master Killswitch toggled by user",
+    by: str = "user",
+    extra_stop_files: Iterable[str | Path] = (),
+) -> dict[str, Any]:
+    """Persistent toggle: enabled=True engages (persists sentinels, aborts transfers, frees RAM); False clears."""
+    if enabled:
+        return engage(settings, why=why, by=by, extra_stop_files=extra_stop_files)
+    return clear(settings, extra_stop_files=extra_stop_files)
+
+
 def assert_active(settings: Any = None, action: str = "continue") -> None:
     MasterKillSwitch.from_settings(settings).assert_active(action)
+
+
+_SAFE_CONSOLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def normalize_console_id(console_id: str) -> str:
+    """Validate and normalize a console identifier for safe sentinel filenames."""
+    cid = str(console_id or "").strip().lower()
+    if not _SAFE_CONSOLE_ID_RE.fullmatch(cid):
+        raise ValueError(f"Invalid console_id for killswitch: {console_id!r}")
+    return cid
+
+
+class ConsoleKillSwitch:
+    """OOP per-console persistent Killswitch with fail-closed hierarchy under MasterKillSwitch.
+
+    Persists across launches in `<data_dir>/console_killswitches/<console_id>.off`.
+    Engaging aborts ONLY HTTP/FTP/TCP/subprocess transfers tagged for `console_id` and releases RAM,
+    leaving other consoles and AI servers undisturbed.
+    """
+
+    def __init__(
+        self,
+        console_id: str,
+        *,
+        data_dir: str | Path,
+        master: MasterKillSwitch | None = None,
+    ) -> None:
+        self.console_id = normalize_console_id(console_id)
+        self.data_dir = Path(data_dir).resolve()
+        self._master = master
+        self._lock = threading.RLock()
+        self.sentinel_path = self.data_dir / "console_killswitches" / f"{self.console_id}.off"
+        self._file = FileSentinelSource(f"console:{self.console_id}", self.sentinel_path)
+        self._local = LocalLatchSource()
+        self._hooks = ShutdownHookRegistry()
+
+    @classmethod
+    def from_settings(cls, settings: Any, console_id: str) -> ConsoleKillSwitch:
+        master = MasterKillSwitch.from_settings(settings)
+        data_dir = master.data_dir if master.data_dir is not None else (master.suite_root / "data")
+        return cls(console_id, data_dir=data_dir, master=master)
+
+    def register_shutdown_hook(self, fn: Callable[[], None]) -> None:
+        self._hooks.register(fn)
+
+    def _individual_trigger(self) -> TriggerMatch | None:
+        return self._local.check() or self._file.check()
+
+    def is_individually_engaged(self) -> bool:
+        return self._individual_trigger() is not None
+
+    def is_engaged(self) -> bool:
+        if self._individual_trigger() is not None:
+            return True
+        if self._master is not None and self._master.is_engaged():
+            return True
+        return False
+
+    is_off = is_engaged
+
+    def reason(self) -> str:
+        hit = self._individual_trigger()
+        if hit is not None:
+            return hit.reason
+        if self._master is not None and self._master.is_engaged():
+            return self._master.reason() or "Master Killswitch is ON"
+        return ""
+
+    def status(self, *, hook_errors: tuple[str, ...] = ()) -> dict[str, Any]:
+        indiv = self._individual_trigger()
+        global_on = bool(self._master is not None and self._master.is_engaged())
+        engaged = (indiv is not None) or global_on
+        why = (
+            indiv.reason
+            if indiv is not None
+            else (self._master.reason() if (global_on and self._master is not None) else "")
+        )
+        out: dict[str, Any] = {
+            "console_id": self.console_id,
+            "engaged": engaged,
+            "individual": indiv is not None,
+            "global_engaged": global_on,
+            "state": KillswitchState.ENGAGED.value if engaged else KillswitchState.ARMED.value,
+            "reason": why if engaged else "",
+            "sentinel_file": str(self.sentinel_path),
+        }
+        if hook_errors:
+            out["hook_errors"] = list(hook_errors)
+        return out
+
+    def engage(
+        self,
+        reason: str = "",
+        *,
+        by: str = "user",
+        write_sentinel: bool = True,
+    ) -> dict[str, Any]:
+        clean_reason = str(reason or f"Console {self.console_id.upper()} Killswitch ON").strip()[:200]
+        payload = {
+            "status": "OFF",
+            "console_id": self.console_id,
+            "active_off": True,
+            "reason": clean_reason,
+            "by": str(by or "user")[:64],
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "updated_unix": time.time(),
+        }
+        serialized = json.dumps(payload, indent=2) + "\n"
+        with self._lock:
+            self._local.engage(serialized, clean_reason)
+            if write_sentinel:
+                self._file.engage(serialized, clean_reason)
+        aborted = abort_console_transfers(self.console_id)
+        hook_errors = self._hooks.fire_once()
+        mem_info = release_memory()
+        st = self.status(hook_errors=hook_errors)
+        st.update({"aborted_transfers": aborted, "memory_released": mem_info})
+        return st
+
+    def reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._local.clear()
+            self._hooks.rearm()
+            removed = self._file.clear()
+        st = self.status()
+        st["sentinel_removed"] = removed
+        return st
+
+    clear = reset
+
+    def toggle(self, *, enabled: bool, reason: str = "", by: str = "user") -> dict[str, Any]:
+        if enabled:
+            return self.engage(reason=reason, by=by)
+        return self.reset()
+
+    def assert_active(self, action: str = "continue") -> None:
+        st = self.status()
+        if st["engaged"]:
+            scope = f"Console {self.console_id.upper()} Killswitch" if st["individual"] else "Master Killswitch"
+            why = st["reason"] or f"{scope} is ON"
+            raise KillswitchEngaged(
+                f"{scope} is ON - refused to {action} ({why}). "
+                f"Toggle {self.console_id.upper()} ON from the Dashboard or Consoles tab to resume."
+            )
+
+    @contextmanager
+    def guarded(self, action: str = "continue") -> Iterator[ConsoleKillSwitch]:
+        self.assert_active(action)
+        yield self
+
+    def guard(self, action: str | None = None) -> Callable[[F], F]:
+        def _decorator(fn: F) -> F:
+            label = action or fn.__name__
+
+            @functools.wraps(fn)
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                self.assert_active(label)
+                return fn(*args, **kwargs)
+
+            return _wrapped  # type: ignore[return-value]
+        return _decorator
+
+
+def console_killswitch(settings: Any, console_id: str) -> ConsoleKillSwitch:
+    """Factory returning the OOP ConsoleKillSwitch for `console_id`."""
+    return ConsoleKillSwitch.from_settings(settings, console_id)
+
+
+def is_console_engaged(settings: Any, console_id: str) -> bool:
+    return ConsoleKillSwitch.from_settings(settings, console_id).is_engaged()
+
+
+def console_status(settings: Any, console_id: str) -> dict[str, Any]:
+    return ConsoleKillSwitch.from_settings(settings, console_id).status()
+
+
+def engage_console(
+    settings: Any,
+    console_id: str,
+    *,
+    why: str = "",
+    by: str = "user",
+) -> dict[str, Any]:
+    return ConsoleKillSwitch.from_settings(settings, console_id).engage(reason=why, by=by)
+
+
+def clear_console(settings: Any, console_id: str) -> dict[str, Any]:
+    return ConsoleKillSwitch.from_settings(settings, console_id).reset()
+
+
+def toggle_console(
+    settings: Any,
+    console_id: str,
+    *,
+    enabled: bool,
+    why: str = "",
+    by: str = "user",
+) -> dict[str, Any]:
+    return ConsoleKillSwitch.from_settings(settings, console_id).toggle(enabled=enabled, reason=why, by=by)
+
+
+def assert_console_active(settings: Any, console_id: str, action: str = "continue") -> None:
+    ConsoleKillSwitch.from_settings(settings, console_id).assert_active(action)
+
+
+def engaged_consoles(settings: Any) -> list[str]:
+    """List console_ids with an active individual persistent killswitch sentinel."""
+    master = MasterKillSwitch.from_settings(settings)
+    data_dir = master.data_dir if master.data_dir is not None else (master.suite_root / "data")
+    ks_dir = data_dir / "console_killswitches"
+    if not ks_dir.is_dir():
+        return []
+    found: list[str] = []
+    for p in sorted(ks_dir.glob("*.off")):
+        if p.is_file() and not p.is_symlink():
+            found.append(p.stem)
+    return found
 
 
 def _self_test() -> int:

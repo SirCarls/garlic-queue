@@ -70,5 +70,41 @@ class StatusFallsBackToWhy(unittest.TestCase):
         self.assertEqual(st["state"], "app-closed")
 
 
+class FleetOracleStatusTests(unittest.TestCase):
+    def test_fleet_ignores_stale_overnight_and_tracks_live_oracle_jobs(self):
+        import json, os, tempfile, time
+        from pathlib import Path
+        from unittest import mock
+        from garlic_queue import config, fleet
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s = config.Settings(base_dir=str(root), data_dir="data", ps3_url="http://192.168.1.50:8080", x360_url="http://192.168.1.60:8080")
+            # 1. Stale overnight progress.json (>5 min old) must NOT falsely mark x360 as working
+            stale_dir = s.data_path / "reports" / "overnight-cod3-x360-20261216-010000"
+            stale_dir.mkdir(parents=True)
+            pf = stale_dir / "progress.json"
+            pf.write_text(json.dumps({"stopped_by": "running", "progress_pct": 12.0, "cycles_done": 5, "total_cases": 1250}), encoding="utf-8")
+            old_ts = time.time() - 600
+            os.utime(pf, (old_ts, old_ts))
+
+            # 2. Fresh running sweep on x360 must mark x360 as working (or busy if /api/status briefly times out)
+            sw_dir = s.data_path / "oracle-jobs" / "sweeps"
+            sw_dir.mkdir(parents=True)
+            (sw_dir / "status.json").write_text(
+                json.dumps({"state": "running", "current": {"item": "x360-vmx128-4M", "server": "X360"}}),
+                encoding="utf-8",
+            )
+            fake_states = {"ps3": {"state": "online"}, "x360": {"state": "offline"}}
+            with mock.patch.object(consoles, "console_status", side_effect=lambda _s, cid: fake_states[cid]):
+                snap = fleet.fleet_summary(s, check_live=True)
+            by_id = {o["id"]: o for o in snap["oracles"]}
+            self.assertEqual(by_id["ps3"]["state"], "online")
+            self.assertEqual(by_id["x360"]["state"], "busy")
+            self.assertIn("x360-vmx128-4M", by_id["x360"]["desc"])
+            self.assertNotIn("Overnight", by_id["x360"]["desc"])
+            self.assertEqual(snap["counts"]["oracle_busy"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

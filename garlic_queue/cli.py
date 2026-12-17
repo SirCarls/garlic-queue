@@ -1212,6 +1212,26 @@ def cmd_fleet(args, s):
 def cmd_killswitch(args, s):
     from . import handoff_workflow, killswitch
     act = args.action
+    cid = str(getattr(args, "console", "") or "").strip().lower()
+    if cid:
+        if act == "on":
+            st = killswitch.engage_console(s, cid, why=args.reason or f"CLI {cid.upper()} killswitch ON")
+            print(f"■ [KILL] {cid.upper()} KILLSWITCH ON ({st['sentinel_file']})")
+            return 0
+        if act == "off":
+            st = killswitch.clear_console(s, cid)
+            print(f"● [ON] {cid.upper()} Killswitch cleared.")
+            if st["engaged"]:
+                print(f"▲ [WARN] Global Master Killswitch is still ON: {st['reason']}")
+                return 1
+            return 0
+        st = killswitch.console_status(s, cid)
+        if st["engaged"]:
+            scope = f"{cid.upper()} KILLSWITCH" if st["individual"] else "MASTER KILLSWITCH"
+            print(f"■ [KILL] {scope} ON: {st['reason'] or 'stop flag present'}")
+            return 1
+        print(f"● [ON] {cid.upper()} Killswitch is OFF (ready)")
+        return 0
     if act == "on":
         st = handoff_workflow.engage_killswitch_and_stop_all(s, why=args.reason or "Engaged via CLI")
         print(f"■ [KILL] MASTER KILLSWITCH ON ({st['master_off_file']})")
@@ -1224,11 +1244,17 @@ def cmd_killswitch(args, s):
             return 1
         return 0
     st = killswitch.status(s)
+    indiv = killswitch.engaged_consoles(s)
     if st["engaged"]:
         print(f"■ [KILL] MASTER KILLSWITCH ON: {st['reason'] or 'stop flag present'}")
         for src in st["sources"]:
             print(f"  source: {src}")
+        if indiv:
+            print(f"  per-console ON: {', '.join(indiv)}")
         return 1
+    if indiv:
+        print(f"● [ON] Master Killswitch is OFF (ready) · per-console ON: {', '.join(indiv)}")
+        return 0
     print("● [ON] Master Killswitch is OFF (ready)")
     return 0
 
@@ -1497,8 +1523,9 @@ def build_parser():
     fl.add_argument("--json", action="store_true", help="print JSON snapshot")
     fl.set_defaults(func=cmd_fleet)
 
-    ks = sub.add_parser("killswitch", help="check, engage (on), or clear (off) the emergency Master Killswitch")
+    ks = sub.add_parser("killswitch", help="check, engage (on), or clear (off) the global or per-console Killswitch")
     ks.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"])
+    ks.add_argument("--console", default="", help="optional console id (e.g. ps3, x360, ps4) for per-console killswitch")
     ks.add_argument("--reason", default="", help="reason to record when turning ON")
     ks.set_defaults(func=cmd_killswitch)
 

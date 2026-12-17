@@ -186,7 +186,7 @@ class JobSet:
         """Waits for the 360. False when stopped. The settings are read again each time: the address may be new."""
         while not self.stopped():
             settings = self.load()
-            state = "kill" if killswitch.is_engaged(settings) else \
+            state = "kill" if killswitch.is_console_engaged(settings, "x360") else \
                 self.status(settings, "x360").get("state", "offline")
             if state not in ("online", "rebuild", "busy"):
                 self.program_checked = False        # turned off or restarted: the stick's version may run next
@@ -235,7 +235,7 @@ class JobSet:
 
                 def log(text):
                     self.say("running", text, name)
-                    if self.stopped():
+                    if self.stopped() or killswitch.is_console_engaged(settings, "x360"):
                         stop.set()
                 log("started")
                 summary, folder = self.run_batch(settings, path, on="x360", log=log, stop=stop)

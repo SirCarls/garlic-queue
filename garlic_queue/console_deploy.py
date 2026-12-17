@@ -259,9 +259,12 @@ class DeployPlan:
     dry_run: bool
 
 
-def _assert_not_killswitched(settings: Any, action: str) -> None:
-    if killswitch is not None and hasattr(killswitch, "assert_active"):
-        killswitch.assert_active(settings, action)
+def _assert_not_killswitched(settings: Any, action: str, *, console_id: str = "") -> None:
+    if killswitch is not None:
+        if console_id and hasattr(killswitch, "assert_console_active"):
+            killswitch.assert_console_active(settings, console_id, action)
+        elif hasattr(killswitch, "assert_active"):
+            killswitch.assert_active(settings, action)
     for env_name in ("GARLIC_MASTER_OFF", "GARLIC_SUITE_OFF"):
         if os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes", "on"):
             raise RuntimeError(f"Master Killswitch engaged ({env_name}=1) during {action}.")
@@ -531,6 +534,7 @@ def deploy_artifact(
     host: str,
     local_path: str | Path,
     *,
+    console_id: str = "",
     port: int | None = None,
     method: str = "",
     remote_dir: str = "",
@@ -544,8 +548,13 @@ def deploy_artifact(
     compute_sha256: bool = True,
     ftp_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute (or dry-run) a single-stream safe remote deployment to an ethernet-capable console."""
-    _assert_not_killswitched(settings, f"deploy to {console_type}")
+    """Execute (or dry-run) a single-stream safe remote deployment to an ethernet-capable console.
+
+    `console_id` distinguishes multiple units of the same `console_type` (e.g. `ps3_2`, `x360_2`) for
+    per-console killswitch checks and targeted transfer aborts.
+    """
+    target_ks_id = str(console_id or console_type).strip().lower()
+    _assert_not_killswitched(settings, f"deploy to {target_ks_id}", console_id=target_ks_id)
     plan = build_deploy_plan(
         console_type,
         host,
@@ -578,79 +587,106 @@ def deploy_artifact(
         factory = ftp_factory or ftplib.FTP
         with _host_ftp_lock(plan.host):
             with factory() as ftp:
-                ftp.connect(plan.host, plan.port, timeout=eff_timeout)
-                if hasattr(ftp, "set_pasv"):
-                    ftp.set_pasv(True)
-                ftp.login(eff_user, eff_pass)
-                _ftp_ensure_dirs(ftp, plan.remote_dir)
-
-                can_rename = hasattr(ftp, "rename")
-                if can_rename:
-                    if plan.console_type in ("x360", "xbox") and len(plan.remote_filename) + 5 > FATX_MAX_SEGMENT:
-                        digest = hashlib.sha256(plan.remote_filename.encode("utf-8", errors="replace")).hexdigest()[:8]
-                        upload_name = f"_gq_{digest}.tmp"
-                    else:
-                        upload_name = f"{plan.remote_filename}.part"
-                else:
-                    upload_name = plan.remote_filename
-                upload_full = posixpath.join(plan.remote_dir, upload_name)
-                sent_bytes = 0
-                next_ks = 4 * 1024 * 1024
-
-                def _on_chunk(chunk: bytes) -> None:
-                    nonlocal sent_bytes, next_ks
-                    sent_bytes += len(chunk)
-                    if sent_bytes >= next_ks:
-                        next_ks = sent_bytes + (4 * 1024 * 1024)
-                        _assert_not_killswitched(settings, f"FTP upload to {plan.console_type}")
-
-                def _do_stor() -> None:
-                    with open(plan.local_file, "rb") as f:
-                        try:
-                            ftp.storbinary(f"STOR {upload_name}", f, blocksize=65536, callback=_on_chunk)
-                        except TypeError:
-                            f.seek(0)
-                            ftp.storbinary(f"STOR {upload_name}", f, blocksize=65536)
-
+                ks_token = killswitch.register_transfer(
+                    ftp, label=f"ftp://{plan.host}:{plan.port}", kind="ftp", console_id=target_ks_id
+                ) if killswitch is not None else None
+                data_tokens: list[int] = []
+                orig_transfercmd = getattr(ftp, "transfercmd", None)
+                if killswitch is not None and isinstance(ftp, ftplib.FTP) and callable(orig_transfercmd):
+                    def _tracked_transfercmd(cmd: str, rest: Any = None):
+                        _assert_not_killswitched(settings, f"FTP data channel to {target_ks_id}", console_id=target_ks_id)
+                        conn = orig_transfercmd(cmd, rest)
+                        data_tokens.append(
+                            killswitch.register_transfer(
+                                conn, label=f"ftp-data://{plan.host}:{plan.port}", kind="ftp-data", console_id=target_ks_id
+                            )
+                        )
+                        return conn
+                    ftp.transfercmd = _tracked_transfercmd  # type: ignore[method-assign]
                 try:
-                    try:
-                        _do_stor()
-                    except (*ftplib.all_errors, OSError):
-                        # XeXMenu 1.2 FTP often fails on PASV data sockets; fall back to Active (PORT) mode once.
-                        if plan.console_type == "x360" and sent_bytes == 0 and hasattr(ftp, "set_pasv"):
-                            ftp.set_pasv(False)
-                            _do_stor()
+                    ftp.connect(plan.host, plan.port, timeout=eff_timeout)
+                    if hasattr(ftp, "set_pasv"):
+                        ftp.set_pasv(True)
+                    ftp.login(eff_user, eff_pass)
+                    _ftp_ensure_dirs(ftp, plan.remote_dir)
+
+                    can_rename = hasattr(ftp, "rename")
+                    if can_rename:
+                        if plan.console_type in ("x360", "xbox") and len(plan.remote_filename) + 5 > FATX_MAX_SEGMENT:
+                            digest = hashlib.sha256(plan.remote_filename.encode("utf-8", errors="replace")).hexdigest()[:8]
+                            upload_name = f"_gq_{digest}.tmp"
                         else:
-                            raise
-                except BaseException:
-                    if can_rename and hasattr(ftp, "delete"):
-                        try:
-                            ftp.delete(upload_name)
-                        except ftplib.all_errors:
-                            pass
-                    raise
+                            upload_name = f"{plan.remote_filename}.part"
+                    else:
+                        upload_name = plan.remote_filename
+                    upload_full = posixpath.join(plan.remote_dir, upload_name)
+                    sent_bytes = 0
+                    next_ks = 256 * 1024
 
-                remote_sz, size_method = _verify_remote_size(ftp, upload_full, plan.size_bytes)
-                if remote_sz is not None and remote_sz != plan.size_bytes:
-                    if can_rename and hasattr(ftp, "delete"):
-                        try:
-                            ftp.delete(upload_name)
-                        except ftplib.all_errors:
-                            pass
-                    raise RuntimeError(
-                        f"FTP size mismatch for {upload_full} ({size_method}): local={plan.size_bytes}, remote={remote_sz}"
-                    )
+                    def _on_chunk(chunk: bytes) -> None:
+                        nonlocal sent_bytes, next_ks
+                        sent_bytes += len(chunk)
+                        if sent_bytes >= next_ks:
+                            next_ks = sent_bytes + (256 * 1024)
+                            _assert_not_killswitched(settings, f"FTP upload to {target_ks_id}", console_id=target_ks_id)
 
-                if can_rename:
-                    if hasattr(ftp, "delete"):
+                    def _do_stor() -> None:
+                        with open(plan.local_file, "rb") as f:
+                            try:
+                                ftp.storbinary(f"STOR {upload_name}", f, blocksize=65536, callback=_on_chunk)
+                            except TypeError:
+                                f.seek(0)
+                                ftp.storbinary(f"STOR {upload_name}", f, blocksize=65536)
+
+                    try:
                         try:
-                            ftp.delete(plan.remote_filename)
-                        except ftplib.all_errors:
-                            pass
-                    ftp.rename(upload_name, plan.remote_filename)
+                            _do_stor()
+                        except (*ftplib.all_errors, OSError):
+                            # XeXMenu 1.2 FTP often fails on PASV data sockets; fall back to Active (PORT) mode once.
+                            if plan.console_type == "x360" and sent_bytes == 0 and hasattr(ftp, "set_pasv"):
+                                _assert_not_killswitched(settings, f"FTP retry to {target_ks_id}", console_id=target_ks_id)
+                                ftp.set_pasv(False)
+                                _do_stor()
+                            else:
+                                raise
+                    except BaseException:
+                        if can_rename and hasattr(ftp, "delete"):
+                            try:
+                                ftp.delete(upload_name)
+                            except (*ftplib.all_errors, OSError, AttributeError):
+                                pass
+                        raise
+
+                    remote_sz, size_method = _verify_remote_size(ftp, upload_full, plan.size_bytes)
+                    if remote_sz is not None and remote_sz != plan.size_bytes:
+                        if can_rename and hasattr(ftp, "delete"):
+                            try:
+                                ftp.delete(upload_name)
+                            except (*ftplib.all_errors, OSError, AttributeError):
+                                pass
+                        raise RuntimeError(
+                            f"FTP size mismatch for {upload_full} ({size_method}): local={plan.size_bytes}, remote={remote_sz}"
+                        )
+
+                    if can_rename:
+                        # Hardware safety: NEVER delete the existing good binary on the console if killswitch tripped!
+                        _assert_not_killswitched(settings, f"FTP finalize rename on {target_ks_id}", console_id=target_ks_id)
+                        if hasattr(ftp, "delete"):
+                            try:
+                                ftp.delete(plan.remote_filename)
+                            except (*ftplib.all_errors, OSError, AttributeError):
+                                pass
+                        ftp.rename(upload_name, plan.remote_filename)
+                finally:
+                    if killswitch is not None:
+                        for dtok in data_tokens:
+                            killswitch.unregister_transfer(dtok)
+                    if ks_token is not None:
+                        killswitch.unregister_transfer(ks_token)
 
         extra_note = ""
         if plan.console_type == "ps3" and trigger_ps3_install and plan.remote_filename.lower().endswith(".pkg"):
+            _assert_not_killswitched(settings, "PS3 webMAN HTTP install trigger", console_id=target_ks_id)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             q_path = urllib.parse.quote(remote_full, safe="/")
             q_url = urllib.parse.quote(remote_full)
@@ -683,16 +719,254 @@ def deploy_artifact(
         }
 
     if plan.method in ("elfldr", "binloader"):
+        _assert_not_killswitched(settings, f"{plan.method} socket deploy", console_id=target_ks_id)
         data = Path(plan.local_file).read_bytes()
-        with contextlib.closing(socket.create_connection((plan.host, plan.port), timeout=eff_timeout)) as sock:
-            sock.settimeout(eff_timeout)
-            sock.sendall(data)
+        try:
+            with contextlib.closing(socket.create_connection((plan.host, plan.port), timeout=eff_timeout)) as sock:
+                sock.settimeout(eff_timeout)
+                ks_token = killswitch.register_transfer(
+                    sock, label=f"{plan.method}://{plan.host}:{plan.port}", kind="tcp", console_id=target_ks_id
+                ) if killswitch is not None else None
+                mv = memoryview(data)
+                try:
+                    for off in range(0, len(mv), 65536):
+                        _assert_not_killswitched(settings, f"{plan.method} send to {plan.host}", console_id=target_ks_id)
+                        sock.sendall(mv[off : off + 65536])
+                finally:
+                    mv.release()
+                    if ks_token is not None:
+                        killswitch.unregister_transfer(ks_token)
+        finally:
+            del data
         return {
             "ok": True,
             "mode": "deployed",
+            "console_id": target_ks_id,
             "elapsed_s": round(time.monotonic() - started, 2),
             "plan": plan.__dict__,
             "message": f"Sent {plan.size_bytes:,} bytes ({plan.magic}) to {plan.method} socket {plan.host}:{plan.port}.",
         }
 
     raise ValueError(f"Use FTP (:5000) for Switch files until NetLoader zlib framing is selected: {plan.method}")
+
+
+class ConsoleDeployer:
+    """OOP single-console artifact deployer (FTP / elfldr / binloader + per-console killswitch)."""
+
+    def __init__(
+        self,
+        settings: Any,
+        console_type: str,
+        host: str,
+        *,
+        console_id: str = "",
+        port: int | None = None,
+        method: str = "",
+        username: str | None = None,
+        password: str | None = None,
+        ftp_profile: str = "",
+        ftp_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.console_type = str(console_type or "").strip().lower()
+        self.console_id = str(console_id or self.console_type).strip().lower()
+        self.host = host
+        self.port = port
+        self.method = method
+        self.username = username
+        self.password = password
+        self.ftp_profile = ftp_profile
+        self.ftp_factory = ftp_factory
+
+    def plan(
+        self,
+        local_path: str | Path,
+        *,
+        remote_dir: str = "",
+        remote_filename: str = "",
+        dry_run: bool = True,
+        compute_sha256: bool = True,
+    ) -> DeployPlan:
+        return build_deploy_plan(
+            self.console_type,
+            self.host,
+            local_path,
+            port=self.port,
+            method=self.method,
+            remote_dir=remote_dir,
+            remote_filename=remote_filename,
+            dry_run=dry_run,
+            compute_sha256=compute_sha256,
+        )
+
+    def deploy(
+        self,
+        local_path: str | Path,
+        *,
+        remote_dir: str = "",
+        remote_filename: str = "",
+        dry_run: bool = False,
+        trigger_ps3_install: bool = False,
+        timeout: float | None = None,
+        compute_sha256: bool = True,
+    ) -> dict[str, Any]:
+        return deploy_artifact(
+            self.settings,
+            self.console_type,
+            self.host,
+            local_path,
+            console_id=self.console_id,
+            port=self.port,
+            method=self.method,
+            remote_dir=remote_dir,
+            remote_filename=remote_filename,
+            username=self.username,
+            password=self.password,
+            ftp_profile=self.ftp_profile,
+            dry_run=dry_run,
+            trigger_ps3_install=trigger_ps3_install,
+            timeout=timeout,
+            compute_sha256=compute_sha256,
+            ftp_factory=self.ftp_factory,
+        )
+
+
+class FleetDeployer:
+    """OOP multi-console fleet deployer with global killswitch and duplicate-endpoint safety."""
+
+    def __init__(
+        self,
+        settings: Any,
+        console_type: str,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+        ftp_profile: str = "",
+        ftp_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.console_type = str(console_type or "").strip().lower()
+        self.username = username
+        self.password = password
+        self.ftp_profile = ftp_profile
+        self.ftp_factory = ftp_factory
+
+    def _killed_endpoints(self, fl: Any) -> dict[tuple[str, int], list[str]]:
+        killed_ep: dict[tuple[str, int], list[str]] = {}
+        if killswitch is not None:
+            for all_u in fl.units():
+                if all_u.host and killswitch.is_console_engaged(self.settings, all_u.id):
+                    killed_ep.setdefault((all_u.host, int(all_u.ftp_port)), []).append(all_u.id)
+        return killed_ep
+
+    def deploy(
+        self,
+        local_path: str | Path,
+        *,
+        unit_ids: list[str] | None = None,
+        remote_dir: str = "",
+        remote_filename: str = "",
+        dry_run: bool = False,
+        trigger_ps3_install: bool = False,
+    ) -> dict[str, Any]:
+        _assert_not_killswitched(self.settings, f"fleet deploy to {self.console_type}")
+        from . import consoles
+        fl = consoles.ConsoleFleet(self.settings)
+        units = fl.by_family(self.console_type, enabled_only=True)
+        if unit_ids:
+            wanted = {str(u).strip().lower() for u in unit_ids}
+            units = [u for u in units if u.id in wanted]
+
+        killed_endpoints = self._killed_endpoints(fl)
+        seen_endpoints: dict[tuple[str, int], str] = {}
+        results: dict[str, dict[str, Any]] = {}
+        for u in units:
+            _assert_not_killswitched(self.settings, f"fleet deploy to {u.id}")
+            if not u.host:
+                results[u.id] = {"ok": False, "skipped": True, "reason": "no LAN IP configured"}
+                continue
+            ep = (u.host, int(u.ftp_port))
+            if killswitch is not None and killswitch.is_console_engaged(self.settings, u.id):
+                results[u.id] = {"ok": False, "skipped": True, "reason": f"{u.id.upper()} Killswitch ON"}
+                continue
+            if ep in killed_endpoints:
+                results[u.id] = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": f"Endpoint {u.host}:{u.ftp_port} halted by {', '.join(k.upper() for k in killed_endpoints[ep])}",
+                }
+                continue
+            if ep in seen_endpoints:
+                results[u.id] = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": f"Duplicate endpoint {u.host}:{u.ftp_port} already deployed via {seen_endpoints[ep]}",
+                }
+                continue
+            seen_endpoints[ep] = u.id
+            unit_deployer = ConsoleDeployer(
+                self.settings,
+                self.console_type,
+                u.host,
+                console_id=u.id,
+                port=u.ftp_port,
+                username=self.username,
+                password=self.password,
+                ftp_profile=self.ftp_profile,
+                ftp_factory=self.ftp_factory,
+            )
+            try:
+                results[u.id] = unit_deployer.deploy(
+                    local_path,
+                    remote_dir=remote_dir or u.deploy_path,
+                    remote_filename=remote_filename,
+                    dry_run=dry_run,
+                    trigger_ps3_install=trigger_ps3_install,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if killswitch is not None and killswitch.is_engaged(self.settings):
+                    raise
+                results[u.id] = {"ok": False, "error": str(exc)}
+        ok_count = sum(1 for r in results.values() if r.get("ok"))
+        skipped_count = sum(1 for r in results.values() if r.get("skipped"))
+        return {
+            "ok": ok_count > 0 and all(r.get("ok") or r.get("skipped") for r in results.values()),
+            "console_type": self.console_type,
+            "deployed": ok_count,
+            "skipped": skipped_count,
+            "total": len(results),
+            "results": results,
+        }
+
+
+def deploy_to_fleet(
+    settings: Any,
+    console_type: str,
+    local_path: str | Path,
+    *,
+    unit_ids: list[str] | None = None,
+    remote_dir: str = "",
+    remote_filename: str = "",
+    username: str | None = None,
+    password: str | None = None,
+    ftp_profile: str = "",
+    dry_run: bool = False,
+    trigger_ps3_install: bool = False,
+    ftp_factory: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Facade delegating to OOP `FleetDeployer`."""
+    return FleetDeployer(
+        settings,
+        console_type,
+        username=username,
+        password=password,
+        ftp_profile=ftp_profile,
+        ftp_factory=ftp_factory,
+    ).deploy(
+        local_path,
+        unit_ids=unit_ids,
+        remote_dir=remote_dir,
+        remote_filename=remote_filename,
+        dry_run=dry_run,
+        trigger_ps3_install=trigger_ps3_install,
+    )

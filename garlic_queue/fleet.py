@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -364,6 +365,8 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
     from .pool import ServerPool
 
     ks = killswitch.status(settings)
+    if ks["engaged"]:
+        check_live = False
     llm_rows: list[dict[str, Any]] = []
     oracle_rows: list[dict[str, Any]] = []
 
@@ -430,20 +433,27 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
                 nm = j.get("name") or "CoD3 Oracle"
                 for t in targets:
                     active_oracle_desc[t] = f"Running {nm} ({pct:.0f}%)" if pct > 0 else f"Running {nm}"
+        now_ts = time.time()
         if store.reports.is_dir():
             for cid_k in ("ps3", "x360"):
                 dirs = sorted(store.reports.glob(f"overnight-cod3-{cid_k}-*"))
                 if dirs and (dirs[-1] / "progress.json").is_file():
-                    p = json.loads((dirs[-1] / "progress.json").read_text(encoding="utf-8"))
-                    if p.get("stopped_by") == "running":
-                        pct = float(p.get("progress_pct") or 0.0)
-                        active_oracle_desc[cid_k] = f"Running Overnight ({pct:.0f}% · c{p.get('cycles_done', 0)} · {p.get('total_cases', 0)})"
+                    pf = dirs[-1] / "progress.json"
+                    # Ignore stale progress.json files (>5 min old) left behind by killed/interrupted runs
+                    if (now_ts - pf.stat().st_mtime) <= 300:
+                        p = json.loads(pf.read_text(encoding="utf-8"))
+                        if p.get("stopped_by") == "running":
+                            pct = float(p.get("progress_pct") or 0.0)
+                            active_oracle_desc[cid_k] = f"Running Overnight ({pct:.0f}% · c{p.get('cycles_done', 0)} · {p.get('total_cases', 0)})"
         oracle_jobs_root = Path(settings.data_path) / "oracle-jobs"
         if oracle_jobs_root.is_dir():
             for job_dir_name in ("ps3", "x360", "sweeps"):
                 st_file = oracle_jobs_root / job_dir_name / "status.json"
                 stop_file = oracle_jobs_root / job_dir_name / "STOP"
                 if not st_file.is_file() or stop_file.exists():
+                    continue
+                # Ignore stale status.json files (>30 min without an update)
+                if (now_ts - st_file.stat().st_mtime) > 1800:
                     continue
                 try:
                     oj = json.loads(st_file.read_text(encoding="utf-8-sig", errors="replace"))
@@ -471,8 +481,13 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
     def _probe_oracle(cid_entry):
         cid, entry = cid_entry
         detail = ""
-        if ks["engaged"]:
+        try:
+            cks = killswitch.console_status(settings, cid)
+        except ValueError:
+            cks = {"engaged": bool(ks["engaged"]), "individual": False, "reason": ks.get("reason", "")}
+        if cks["engaged"]:
             ostate = "kill"
+            detail = cks["reason"] or ("Master Killswitch ON" if ks["engaged"] else f"{cid.upper()} Killswitch ON")
         elif check_live and entry.get("enabled", True) and entry.get("url"):
             st = consoles.console_status(settings, cid)
             raw_st = str(st.get("state") or "offline").strip().lower()
@@ -488,8 +503,11 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
         live_act = active_oracle_desc.get(cid)
         if ostate in ("online", "ready", "ok") and live_act:
             ostate = "working"
+        elif ostate == "offline" and live_act:
+            # Single-threaded console HTTP servers (e.g. X360 lwIP) can pause /api/status briefly mid-sweep chunk.
+            ostate = "busy"
         badge, level, label = symbol_for(ostate)
-        if ostate == "working" and live_act:
+        if ostate in ("working", "busy") and live_act:
             desc = live_act
         elif detail and ostate not in ("online", "ready", "ok"):
             desc = f"{label} ({detail[:48]})"
@@ -504,6 +522,8 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
             "badge": badge,
             "level": level,
             "desc": desc,
+            "killswitch_engaged": bool(cks["engaged"]),
+            "killswitch_individual": bool(cks["individual"]),
         }
 
     if check_live and (len(pool.members) + len(all_oracles)) > 1:
@@ -553,3 +573,23 @@ def fleet_summary(settings: Any, *, check_live: bool = False) -> dict[str, Any]:
             "oracle_total": len(oracle_rows),
         },
     }
+
+
+class FleetMonitor:
+    """OOP fleet monitor encapsulating live/cached LLM & console oracle health, RAM budget, and killswitch views."""
+
+    def __init__(self, settings: Any) -> None:
+        self.settings = settings
+
+    def summary(self, *, check_live: bool = False) -> dict[str, Any]:
+        return fleet_summary(self.settings, check_live=check_live)
+
+    def local_memory(self) -> dict[str, int]:
+        return detect_local_memory()
+
+    def memory_budget(self, *, vram_total_mb: int = 0, machine_type: str = "laptop_gpu") -> dict[str, Any]:
+        mem = self.local_memory()
+        return safe_memory_budget(mem["total_mb"], vram_total_mb=vram_total_mb, machine_type=machine_type)
+
+    def symbol(self, state: str) -> tuple[str, str, str]:
+        return symbol_for(state)

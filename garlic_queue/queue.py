@@ -303,11 +303,13 @@ class JobStore:
             job["status"], job["error"] = "cancelled", None
         return True
 
-    def open_jobs(self):
+    def open_jobs(self, *, exclude_ids: set[str] | frozenset[str] = frozenset()):
         all_list = self.all()
         by_id = {j["id"]: j for j in all_list}
         result = []
         for j in all_list:
+            if j["id"] in exclude_ids:
+                continue
             if j["status"] in FINISHED:
                 continue
             if j.get("hold") or j["status"] == "held":
@@ -464,10 +466,14 @@ class JobStore:
 
 
 def _job_consoles(job) -> set[str]:
-    """Return the console hardware resources ('ps3', 'x360') required by a job."""
+    """Return the console hardware resources ('ps3', 'x360', or explicit unit_id like 'ps3_2') required by a job."""
     if job.get("kind") != "cod3_oracle":
         return set()
-    mode = str((job.get("state") or {}).get("mode") or "").strip().lower()
+    st = job.get("state") or {}
+    pinned = str(st.get("console_id") or "").strip().lower()
+    if pinned:
+        return {pinned}
+    mode = str(st.get("mode") or "").strip().lower()
     if mode == "ps3":
         return {"ps3"}
     if mode == "x360":
@@ -475,6 +481,25 @@ def _job_consoles(job) -> set[str]:
     if mode in ("compare", "both"):
         return {"ps3", "x360"}
     return set()
+
+
+def _assign_job_consoles(settings, job, *, busy_consoles: set[str], killed_consoles: set[str]) -> set[str] | None:
+    """Resolve concrete console unit IDs for `job` across multi-instance fleets, or None if no free unit exists."""
+    reqs = _job_consoles(job)
+    if not reqs:
+        return set()
+    from . import consoles
+    fl = consoles.ConsoleFleet(settings)
+    pinned = bool(str((job.get("state") or {}).get("console_id") or "").strip())
+    assigned: set[str] = set()
+    temp_busy = set(busy_consoles)
+    for req in sorted(reqs):
+        picked = fl.pick_unit(req, busy=temp_busy, killed=killed_consoles, exact_only=pinned)
+        if picked is None:
+            return None
+        assigned.add(picked)
+        temp_busy.add(picked)
+    return assigned
 
 
 def pick_next(open_jobs, last_track=None):
@@ -754,10 +779,15 @@ class Runner:
     def workers(self) -> int:
         base = max(1, getattr(self.client, "total_slots", 1)) if getattr(self.client, "members", None) else 1
         if any(j.get("kind") == "cod3_oracle" for j in self.store.open_jobs()):
-            return max(3, base)
+            from . import consoles
+            n_units = len(consoles.ConsoleFleet(self.s).units(enabled_only=True))
+            return max(3, base, n_units + 1)
         return base
 
     def run(self, once=False, idle_seconds=30, max_steps=0):
+        if killswitch.is_engaged(self.s):
+            self.log(f"{now()} Master Killswitch ON ({killswitch.reason(self.s)}); refusing to start queue")
+            return 0
         self.lock = RunnerLock(self.store.lock_file, stale_seconds=stale_after(self.s))
         self.lock.acquire()
         self.store.stop_file.unlink(missing_ok=True)
@@ -777,7 +807,19 @@ class Runner:
                     self.log(f"{now()} stop requested; exiting")
                     return steps
                 self._maybe_reload_settings()
-                job = pick_next_for_client(self.store.open_jobs(), self.last_track, self.client, self.s.chars_per_token)
+                killed_cids = set(killswitch.engaged_consoles(self.s))
+                open_cands = []
+                cand_assign: dict[str, set[str]] = {}
+                for j in self.store.open_jobs():
+                    asgn = _assign_job_consoles(self.s, j, busy_consoles=set(), killed_consoles=killed_cids)
+                    if asgn is not None:
+                        open_cands.append(j)
+                        cand_assign[j["id"]] = asgn
+                job = pick_next_for_client(open_cands, self.last_track, self.client, self.s.chars_per_token)
+                if job is not None:
+                    asgn = cand_assign.get(job["id"], set())
+                    if len(asgn) == 1 and isinstance(job.get("state"), dict):
+                        job["state"]["assigned_console_id"] = next(iter(asgn))
                 if job is None:
                     if once:
                         return steps
@@ -824,15 +866,25 @@ class Runner:
             unavailable = 0
             while not stop_asked():
                 self._maybe_reload_settings()
+                assigned_units: set[str] = set()
                 with guard:
-                    candidates = [
-                        j for j in self.store.open_jobs()
-                        if j["id"] not in busy and not (_job_consoles(j) & busy_consoles)
-                    ]
+                    killed_cids = set(killswitch.engaged_consoles(self.s))
+                    candidates = []
+                    cand_assign: dict[str, set[str]] = {}
+                    for j in self.store.open_jobs(exclude_ids=busy):
+                        if j["id"] in busy:
+                            continue
+                        asgn = _assign_job_consoles(self.s, j, busy_consoles=busy_consoles, killed_consoles=killed_cids)
+                        if asgn is not None:
+                            candidates.append(j)
+                            cand_assign[j["id"]] = asgn
                     job = pick_next_for_client(candidates, self.last_track, self.client, self.s.chars_per_token)
                     if job is not None:
+                        assigned_units = cand_assign.get(job["id"], set())
+                        if len(assigned_units) == 1 and isinstance(job.get("state"), dict):
+                            job["state"]["assigned_console_id"] = next(iter(assigned_units))
                         busy.add(job["id"])
-                        busy_consoles.update(_job_consoles(job))
+                        busy_consoles.update(assigned_units)
                         self.last_track = job["track"]
                     elif once and not busy:
                         stop.set()
@@ -846,7 +898,7 @@ class Runner:
                 finally:
                     with guard:
                         busy.discard(job["id"])
-                        busy_consoles.difference_update(_job_consoles(job))
+                        busy_consoles.difference_update(assigned_units)
                         wake.set()
                 steps[0] += 1
                 if max_steps and steps[0] >= max_steps:
@@ -880,13 +932,13 @@ class Runner:
             stop_asked()
             for t in threads:
                 t.join(timeout=0.5)
-        if self.store.stop_file.exists():
+        if self.store.stop_file.exists() and not killswitch.is_engaged(self.s):
             self.store.stop_file.unlink(missing_ok=True)
         return steps[0]
 
     def _wait(self, seconds):
         end = time.monotonic() + seconds
-        while time.monotonic() < end and not self.store.stop_file.exists():
+        while time.monotonic() < end and not self.store.stop_file.exists() and not killswitch.is_engaged(self.s):
             if self.lock:
                 self.lock.beat()
             self.sleep(min(1.0, max(0.0, end - time.monotonic())))

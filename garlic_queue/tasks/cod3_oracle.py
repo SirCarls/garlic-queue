@@ -28,6 +28,8 @@ class Cod3OracleTask:
             "suite": suite,
             "mode": mode,
             "pack": pack,
+            "console_id": str(spec.get("console_id") or "").strip().lower(),
+            "assigned_console_id": "",
             "hours": hours,
             "loops": loops,
             "cases_per_cycle": cases_per_cycle,
@@ -51,6 +53,13 @@ class Cod3OracleTask:
         suite = state.get("suite", "cod3")
         mode = state.get("mode", "x360")
         pack = state.get("pack", "all")
+        unit_id = str(state.get("assigned_console_id") or state.get("console_id") or "").strip().lower()
+        unit_runner = None
+        if unit_id and mode in ("ps3", "x360"):
+            from .. import consoles
+            def _unit_runner(settings, cmd, args=(), on=None, **kw):
+                return consoles.run_client(settings, cmd, args, on=unit_id, **kw)
+            unit_runner = _unit_runner
 
         if suite == "cod3_overnight":
             res = cod3_overnight_oracle.Cod3OvernightRunner(s).run(
@@ -59,6 +68,7 @@ class Cod3OracleTask:
                 loops=int(state.get("loops", 0)),
                 cases_per_cycle=int(state.get("cases_per_cycle", 250)),
                 resume_dir=state.get("run_dir") or None,
+                client_runner=unit_runner,
             )
             rep = Path(str(res.get("summary_path") or ""))
             state["run_dir"] = str(res.get("run_dir") or "")
@@ -72,10 +82,10 @@ class Cod3OracleTask:
             state["status"] = "working" if stopped_by == "STOP_file" else "done"
             return
         elif suite == "gpu_mem":
-            res = gpu_mem_oracle_tests.GpuMemSuiteRunner(s).run(mode=mode, pack=pack)
+            res = gpu_mem_oracle_tests.GpuMemSuiteRunner(s).run(mode=mode, pack=pack, client_runner=unit_runner)
             rep = Path(str(res.get("report_path") or ""))
         else:
-            res = cod3_oracle_tests.Cod3OracleSuiteRunner(s).run(mode=mode, pack=pack)
+            res = cod3_oracle_tests.Cod3OracleSuiteRunner(s).run(mode=mode, pack=pack, client_runner=unit_runner)
             rep = Path(str(res.get("report_path") or ""))
 
         state["report_path"] = str(rep)
@@ -88,8 +98,9 @@ class Cod3OracleTask:
     def report(self, state: dict[str, Any]) -> str:
         body = state.get("summary_text") or ""
         rep = state.get("report_path") or ""
+        unit_lbl = state.get("assigned_console_id") or state.get("console_id") or state.get("mode")
         header = (
-            f"- **Suite:** `{state.get('suite')}` | **Mode:** `{state.get('mode')}` | **Pack:** `{state.get('pack')}`\n"
+            f"- **Suite:** `{state.get('suite')}` | **Mode:** `{state.get('mode')}` | **Unit:** `{unit_lbl}` | **Pack:** `{state.get('pack')}`\n"
             f"- **Report file:** `{rep}`\n\n"
         )
         return header + (body if body else "_No report text recorded._\n")

@@ -845,6 +845,9 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
     def refresh_helpers():
         try:
             s = settings_now()
+            if killswitch.is_engaged(s):
+                frame.after(10_000, refresh_helpers)
+                return
             choices = ["Auto (priority order)"] + list(config.ordered_server_names(s))
             target_box.configure(values=choices)
             if target_var.get() not in choices:
@@ -917,7 +920,7 @@ def build_ask_tab(parent, settings_now, colors, on_queued=None):
             return "break"
         s = settings_now()
         if killswitch.is_engaged(s):
-            status.set(f"■ MASTER KILLSWITCH ON — {killswitch.reason(s) or 'turn off on Dashboard first'}")
+            status.set(f"■ KILLSWITCH ON — {killswitch.reason(s) or 'toggle OFF in top bar or Dashboard first'}")
             return "break"
         picked_srv = target_var.get().strip()
         target_srv = None if (not picked_srv or picked_srv == "Auto (priority order)") else picked_srv
@@ -1057,10 +1060,13 @@ class WindowRunner:
         if self.running():
             return "Already answering."
         s = self.settings_now()
+        if killswitch.is_engaged(s):
+            return f"Master Killswitch is ON ({killswitch.reason(s) or 'persistent'}) — queue start blocked."
         store = job_queue.JobStore(s.data_path)
         age = job_queue.lock_age(store)
         if age is not None and age < job_queue.stale_after(s):
             return "The list is already being answered somewhere else (a terminal or an agent): nothing to do."
+        store.stop_file.unlink(missing_ok=True)
         self.runner = job_queue.Runner(s, make_client(s), store=store, log=self.log)
 
         def work():
@@ -1107,21 +1113,22 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
     server_var, runner_var, counts_var, stamp_var = (tk.StringVar(master=frame) for _ in range(4))
     filter_var = tk.StringVar(master=frame, value="all")
 
-    # Compact Row 1: status + primary start/pause/push controls
+    # Row 1: status + primary start/pause/push controls (grid prevents overlap on narrow windows)
     top = ttk.Frame(frame)
     top.pack(fill="x", pady=(0, 4))
+    top.columnconfigure(0, weight=1)
     top_left = ttk.Frame(top)
-    top_left.pack(side="left", fill="x", expand=True)
+    top_left.grid(row=0, column=0, sticky="ew", padx=(0, 8))
     ttk.Label(top_left, textvariable=runner_var, style="Heading.TLabel").pack(anchor="w")
     ttk.Label(top_left, textvariable=counts_var, style="Muted.TLabel").pack(anchor="w")
     top_right = ttk.Frame(top)
-    top_right.pack(side="right")
-    auto_start = tk.BooleanVar(master=frame, value=True)
-    ttk.Checkbutton(top_right, text="Auto-start", variable=auto_start).pack(side="right", padx=(8, 0))
+    top_right.grid(row=0, column=1, sticky="e")
+    run_button = ttk.Button(top_right, text="▶ Start Queue", style="Big.TButton")
+    run_button.pack(side="left")
     push_button = ttk.Button(top_right, text="Push JSON...")
-    push_button.pack(side="right", padx=(6, 0))
-    run_button = ttk.Button(top_right, text="Start answering", style="Big.TButton")
-    run_button.pack(side="right")
+    push_button.pack(side="left", padx=(6, 0))
+    auto_start = tk.BooleanVar(master=frame, value=True)
+    ttk.Checkbutton(top_right, text="Auto-start", variable=auto_start).pack(side="left", padx=(8, 0))
 
     prog_row = ttk.Frame(frame)
     prog_row.pack(fill="x", pady=(0, 6))
@@ -1130,11 +1137,10 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
     queue_pbar = ttk.Progressbar(prog_row, orient="horizontal", mode="determinate", maximum=100.0, value=0.0)
     queue_pbar.pack(fill="x", pady=(2, 0))
 
-    # Compact Row 2: status filter pills on left, clean job actions on right
-    actions_row = ttk.Frame(frame)
-    actions_row.pack(fill="x", pady=(0, 6))
-    filter_bar = ttk.Frame(actions_row)
-    filter_bar.pack(side="left")
+    # Row 2: dedicated status filter bar (own row so it never collides with buttons)
+    filter_bar = ttk.Frame(frame)
+    filter_bar.pack(fill="x", pady=(0, 4))
+    ttk.Label(filter_bar, text="Show:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
     for fval, flbl in (("all", "All"), ("running", "▶ Running"), ("pending", "⏳ Pending"), ("done", "✓ Done"), ("failed", "✕ Failed")):
         ttk.Radiobutton(
             filter_bar,
@@ -1142,24 +1148,25 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
             value=fval,
             variable=filter_var,
             command=lambda: _apply_filter_now(),
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 8))
 
-    act_btns = ttk.Frame(actions_row)
-    act_btns.pack(side="right")
-    bump_button = ttk.Button(act_btns, text="▲ Top", width=6)
-    bump_button.pack(side="left")
-    up_button = ttk.Button(act_btns, text="▲", width=3)
-    up_button.pack(side="left", padx=(3, 0))
-    down_button = ttk.Button(act_btns, text="▼", width=3)
-    down_button.pack(side="left", padx=(3, 0))
-    retry_button = ttk.Button(act_btns, text="Retry")
-    retry_button.pack(side="left", padx=(8, 0))
-    cancel_button = ttk.Button(act_btns, text="Cancel")
-    cancel_button.pack(side="left", padx=(4, 0))
-    remove_button = ttk.Button(act_btns, text="Remove")
+    # Row 3: dedicated full-width queue action bar (Cancel & Remove always first and visible)
+    actions_row = ttk.Frame(frame)
+    actions_row.pack(fill="x", pady=(0, 6))
+    cancel_button = ttk.Button(actions_row, text="Cancel")
+    cancel_button.pack(side="left")
+    remove_button = ttk.Button(actions_row, text="Remove")
     remove_button.pack(side="left", padx=(4, 0))
-    clear_done_button = ttk.Button(act_btns, text="Clear Done")
-    clear_done_button.pack(side="left", padx=(8, 0))
+    retry_button = ttk.Button(actions_row, text="Retry")
+    retry_button.pack(side="left", padx=(4, 0))
+    bump_button = ttk.Button(actions_row, text="▲ Top", width=6)
+    bump_button.pack(side="left", padx=(12, 0))
+    up_button = ttk.Button(actions_row, text="▲ Up", width=5)
+    up_button.pack(side="left", padx=(3, 0))
+    down_button = ttk.Button(actions_row, text="▼ Down", width=7)
+    down_button.pack(side="left", padx=(3, 0))
+    clear_done_button = ttk.Button(actions_row, text="Clear Done")
+    clear_done_button.pack(side="left", padx=(12, 0))
 
     bottom = ttk.Frame(frame)
     bottom.pack(side="bottom", fill="x", pady=(6, 0))
@@ -1289,7 +1296,7 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
         except (KeyError, ValueError, OSError) as e:
             stamp_var.set(f"Not retried: {e}")
             return
-        stamp_var.set("It's waiting to be answered again." + ("" if runner.running() else " Press Start answering."))
+        stamp_var.set("It's waiting to be answered again." + ("" if runner.running() else " Press ▶ Start Queue."))
         refresh_now()
 
     def on_switch_ai():
@@ -1588,9 +1595,13 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
             got_log = True
         if got_log:
             _schedule_refresh()
-        run_label = "Pause" if runner.running() else "Start answering"
+        s_poll = settings_now()
+        ks_global_on = killswitch.is_engaged(s_poll)
+        ks_consoles_on = killswitch.engaged_consoles(s_poll)
+        run_label = "■ Pause Queue" if runner.running() else "▶ Start Queue"
         if str(run_button.cget("text")) != run_label:
             run_button.configure(text=run_label)
+        run_button.state(["disabled"] if (ks_global_on and not runner.running()) else ["!disabled"])
         try:
             data = results.get_nowait()
         except queue.Empty:
@@ -1601,7 +1612,12 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
             stamp_var.set(f"Couldn't read the queue: {data}")
         else:
             server_var.set(data["server"])
-            runner_txt = "Answering the list now (press Pause to stop)" if runner.running() else data["runner"]
+            if ks_global_on:
+                runner_txt = f"■ KILLSWITCH ON ({killswitch.reason(s_poll) or 'persistent'}) — queue halted"
+            else:
+                runner_txt = "Running queue now (press ■ Pause Queue to stop)" if runner.running() else data["runner"]
+                if ks_consoles_on:
+                    runner_txt += f" · Halted consoles: {', '.join(c.upper() for c in ks_consoles_on)}"
             if runner_var.get() != runner_txt:
                 runner_var.set(runner_txt)
             if counts_var.get() != data["counts"]:
@@ -1636,9 +1652,12 @@ def build_jobs_tab(parent, settings_now, colors, runner_holder=None):
             elif data["jobs"] and all(r[2] in ("done", "unsure", "cancelled", "failed") for r in data["jobs"]):
                 queue_pbar.configure(value=100.0)
                 progress_var.set("All listed jobs finished (100%).")
+            elif ks_global_on:
+                queue_pbar.configure(value=0.0)
+                progress_var.set("■ Killswitch ON — toggle OFF in the Top Bar or Dashboard to run queued jobs.")
             else:
                 queue_pbar.configure(value=0.0)
-                progress_var.set("Idle — press Start answering to run queued jobs.")
+                progress_var.set("Idle — press ▶ Start Queue to run queued jobs.")
             if state["shown"] and tree.exists(state["shown"]):
                 info = updates.get(state["shown"])
                 live_tick = data["time"] if (info and info[0] in ("answering", "working")) else None
@@ -1833,29 +1852,50 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
     fleet_badge_lbl.pack(side="left", fill="x", expand=True)
     fleet_badge_lbl.bind("<Button-1>", lambda _e: show_tab(dashboard_tab.DASHBOARD_TAB))
 
-    def _strip_engage_killswitch():
+    def _strip_toggle_killswitch():
         from tkinter import messagebox
+        from . import handoff_workflow
+        s = settings_for_jobs()
+        if killswitch.is_engaged(s):
+            extra = [w.stop_file for w in handoff_workflow.list_workflows(s, probe_subprocesses=False) if w.stop_file]
+            st = killswitch.clear(s, extra_stop_files=extra)
+            if st.get("engaged"):
+                messagebox.showwarning(
+                    "Killswitch Env Var Set",
+                    f"Sentinel files cleared, but environment variable lock remains:\n{st.get('reason')}",
+                    parent=root,
+                )
+            refresh_fleet_strip()
+            getattr(dash_tab, "refresh_now", lambda: None)()
+            check_now()
+            return
         if not messagebox.askyesno(
-            "Engage MASTER KILLSWITCH",
-            "Pause ALL AI queries, queue runners, console sends, and offline workflows now?",
+            "Turn ON Persistent Killswitch",
+            "Stop ALL background processes, HTTP/FTP transfers, AI queries, and console jobs, "
+            "release RAM, and keep the Killswitch ON across restarts?",
             parent=root,
         ):
             return
-        from . import handoff_workflow
-        handoff_workflow.engage_killswitch_and_stop_all(settings_for_jobs(), why="User pressed Top Bar MASTER OFF")
+        for r in runners:
+            try:
+                r.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        handoff_workflow.engage_killswitch_and_stop_all(
+            s, why="User toggled Top Bar Killswitch ON", async_stop_scripts=True
+        )
+        while not checks.empty():
+            try:
+                checks.get_nowait()
+            except queue.Empty:
+                break
         refresh_fleet_strip()
+        getattr(dash_tab, "refresh_now", lambda: None)()
         check_now()
 
-    def _strip_clear_killswitch():
-        killswitch.clear(settings_for_jobs())
-        refresh_fleet_strip()
-        check_now()
-
-    ks_reset_btn = ttk.Button(ks_strip, text="Reset Killswitch", command=_strip_clear_killswitch)
-    ks_reset_btn.pack(side="right", padx=(4, 6), pady=3)
-    ks_off_btn = tk.Button(
+    ks_toggle_btn = tk.Button(
         ks_strip,
-        text="■ MASTER OFF",
+        text="■ KILLSWITCH: OFF",
         background="#b91c1c",
         foreground="#ffffff",
         activebackground="#dc2626",
@@ -1865,9 +1905,9 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         pady=2,
         relief="flat",
         cursor="hand2",
-        command=_strip_engage_killswitch,
+        command=_strip_toggle_killswitch,
     )
-    ks_off_btn.pack(side="right", pady=3)
+    ks_toggle_btn.pack(side="right", padx=(4, 6), pady=3)
 
     helper_grid = tk.Frame(bar, background=colors["panel"])
     helper_grid.pack(fill="x", padx=12, pady=(5, 6))
@@ -1931,7 +1971,9 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         except Exception:  # noqa: BLE001
             pass
         low = str(text or "").lower()
-        if "slowing" in low or "holding back" in low or "cooling" in low or "fan-grace" in low:
+        if "killswitch" in low:
+            st = "kill"
+        elif "slowing" in low or "holding back" in low or "cooling" in low or "fan-grace" in low:
             st = "cooling"
         elif "low ram" in low or "ram-low" in low:
             st = "ram-low"
@@ -1981,16 +2023,24 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         refresh_console_line(which)
 
     def refresh_console_line(which):
-        level, short = consoles.light(console_state[which])
+        level, short = consoles.light(console_state.get(which, "checking"))
+        row_key = which if which in helper_rows else f"console:{which}"
+        if row_key not in helper_rows and which not in ("ps3", "x360", "xbox"):
+            try:
+                u = consoles.ConsoleFleet(settings_for_jobs()).get(which)
+                helper_row(row_key, u.label if u else which, CONSOLES_TAB)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            c = console_use.load(settings_for_jobs().data_path)[which]
+            usage = console_use.load(settings_for_jobs().data_path)
+            c = usage.get(which) or {"calls": 0, "instructions": 0}
             used = (f"helped {console_use.helped(c):,} times, {c['instructions']:,} instructions run"
                     if c["calls"] else "not used yet")
         except Exception:  # noqa: BLE001
             used = ""
-        if console_state[which] in ("unset", "unused") and used == "not used yet":
+        if console_state.get(which) in ("unset", "unused") and used == "not used yet":
             used = ""
-        set_helper(which, level, f"{short} · {used}" if used else short)
+        set_helper(row_key, level, f"{short} · {used}" if used else short)
 
     def refresh_fleet_strip():
         try:
@@ -2003,18 +2053,35 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
             online_con = sum(1 for k, v in console_state.items() if v in ("online", "busy"))
             total_con = max(len(con_all), sum(1 for k in ("ps3", "x360") if console_state.get(k) not in ("unset", "unused")))
             conflicts = consoles.detect_conflicts(s)
+            indiv_ks = killswitch.engaged_consoles(s)
+            indiv_tag = f" · Halted: {', '.join(c.upper() for c in indiv_ks)}" if indiv_ks else ""
             if ks["engaged"]:
                 fleet_badge_lbl.configure(
-                    text=f"■ [KILL] MASTER KILLSWITCH ON ({ks['reason'] or 'stop flag'}) — click Reset Killswitch to resume",
+                    text=f"■ [KILL] KILLSWITCH ON (PERSISTENT: {ks['reason'] or 'stop flag'}) — background processes & transfers halted{indiv_tag}",
                     foreground=bar_colors["bad"],
                 )
                 ks_strip.configure(highlightbackground=bar_colors["bad"])
-            elif conflicts:
+                ks_toggle_btn.configure(
+                    text="▶ KILLSWITCH: ON (Resume)",
+                    background="#15803d",
+                    activebackground="#16a34a",
+                )
+            elif conflicts or indiv_ks:
+                warn_bits = []
+                if conflicts:
+                    warn_bits.append(f"{len(conflicts)} oracle conflict(s)")
+                if indiv_ks:
+                    warn_bits.append(f"Halted: {', '.join(c.upper() for c in indiv_ks)}")
                 fleet_badge_lbl.configure(
-                    text=f"▲ [WARN] AI online: {online_srv}/{total_srv} · Consoles online: {online_con}/{total_con} · {len(conflicts)} oracle conflict(s)",
+                    text=f"▲ [WARN] AI online: {online_srv}/{total_srv} · Consoles online: {online_con}/{total_con} · {' · '.join(warn_bits)}",
                     foreground=bar_colors["warn"],
                 )
                 ks_strip.configure(highlightbackground=bar_colors["warn"])
+                ks_toggle_btn.configure(
+                    text="■ KILLSWITCH: OFF",
+                    background="#b91c1c",
+                    activebackground="#dc2626",
+                )
             else:
                 state_key = "online" if (online_srv or online_con) else "idle"
                 badge, lvl, _ = fleet.symbol_for(state_key)
@@ -2023,6 +2090,11 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
                     foreground=bar_colors.get(lvl, colors["fg"]),
                 )
                 ks_strip.configure(highlightbackground=colors["border"])
+                ks_toggle_btn.configure(
+                    text="■ KILLSWITCH: OFF",
+                    background="#b91c1c",
+                    activebackground="#dc2626",
+                )
         except Exception:  # noqa: BLE001
             pass
 
@@ -2118,8 +2190,22 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
     def check_now():
         if check_state["busy"]:
             return
-        check_state["busy"] = True
         s, saved = settings_for_jobs(), target.is_file()
+        if killswitch.is_engaged(s):
+            show_connection("bad", "Killswitch ON (persistent) — background checks & HTTP paused")
+            for which in console_state:
+                console_state[which] = "kill"
+                refresh_console_line(which)
+            refresh_fleet_strip()
+            return
+        for which in console_state:
+            if killswitch.is_console_engaged(s, which):
+                console_state[which] = "kill"
+                refresh_console_line(which)
+            elif console_state[which] == "kill":
+                console_state[which] = "checking"
+                refresh_console_line(which)
+        check_state["busy"] = True
         helper_row("main", s.server_name or "Model", SETUP_TAB)
 
         def work():
@@ -2625,7 +2711,9 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         colors,
         runner_holder=runners,
         on_tab=select_tab_by_title,
+        on_killswitch_change=lambda: (refresh_fleet_strip(), check_now()),
         on_start_queue=lambda: runners[0].start() if runners else "Open Jobs tab to start queue",
+        on_console_status=show_console,
     )
     notebook.insert(0, dash_tab, text=dashboard_tab.DASHBOARD_TAB)
     notebook.add(build_ask_tab(notebook, settings_for_jobs, colors, on_queued=queued), text=ASK_TAB)
@@ -2692,6 +2780,7 @@ def run(config_path=None, config_problem=None, theme="dark", tab=None):
         on_save_key()
 
     save_key_button.configure(command=_masked_save_key)
+    refresh_fleet_strip()
     root.after(150, poll)
     poll_checks()
     root.after(400, check_every)
